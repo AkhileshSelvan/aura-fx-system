@@ -34,6 +34,15 @@ Exit engines:
   updated on each closed bar, ratcheting strictly forward and effective from the next bar.
   The hard TP is a 6R safety cap. Once the stop is locked at breakeven or better, the time
   barrier extends from 240 to 480 minutes. The *initial* stop and size are never changed.
+* ``FULL_FIXED``: no partial close and no breakeven move - 100 % of the lots are held to the
+  ticket's hard SL, hard TP or the vertical time barrier.
+* ``FULL_TRAILING``: no partial close; at +1R the stop moves to entry + spread buffer, then the
+  same closed-bar Chandelier trail as ``TRAILING_3PHASE`` (+1.5R activation, ``2.0 * ATR``,
+  forward-only ratchet), the 6R TP safety cap and the once-only extended time barrier.
+
+Bar period: ``BacktestConfig.bar_minutes`` (15 = M15, 60 = H1) defines the "very next bar"
+contiguity check. ``vertical_exit_minutes`` / ``tp_r_multiple`` optionally override the
+firewall's ``RiskConfig`` - which still validates them against its own hard limits.
 """
 
 from __future__ import annotations
@@ -72,9 +81,10 @@ from src.risk.firewall import (
     RiskFirewall,
     TradeSignal,
 )
-from src.strategy.base import BAR_DELTA, CausalStrategy
+from src.strategy.base import CausalStrategy
 
 __all__ = [
+    "PARTIAL_MODE_NONE",
     "BacktestConfig",
     "BacktestResult",
     "ExitMode",
@@ -85,7 +95,6 @@ __all__ = [
 ]
 
 _PRICE_COLS: Final[tuple[str, ...]] = ("open", "high", "low", "close")
-_BAR_NS: Final[int] = int(BAR_DELTA.value)
 _ZERO: Final[Decimal] = Decimal(0)
 #: Isolated arithmetic context (the caller's ambient decimal settings never leak in).
 _DECIMAL_CTX: Final[Context] = Context(
@@ -96,6 +105,27 @@ _DECIMAL_CTX: Final[Context] = Context(
 class ExitMode(StrEnum):
     FIXED_TRIPLE_BARRIER = "FIXED_TRIPLE_BARRIER"
     TRAILING_3PHASE = "TRAILING_3PHASE"
+    FULL_FIXED = "FULL_FIXED"
+    FULL_TRAILING = "FULL_TRAILING"
+
+    @property
+    def books_partial(self) -> bool:
+        """Closes 50 % at +1R (``SPLIT_50`` tickets)."""
+        return self in (ExitMode.FIXED_TRIPLE_BARRIER, ExitMode.TRAILING_3PHASE)
+
+    @property
+    def locks_breakeven(self) -> bool:
+        """Moves the stop to entry + spread buffer at +1R."""
+        return self is not ExitMode.FULL_FIXED
+
+    @property
+    def trails(self) -> bool:
+        """Chandelier trail past +1.5R, 6R TP cap, extended time barrier once locked."""
+        return self in (ExitMode.TRAILING_3PHASE, ExitMode.FULL_TRAILING)
+
+
+#: Partial mode recorded for exit modes that never partial-close.
+PARTIAL_MODE_NONE: Final[str] = "NONE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +148,19 @@ class BacktestConfig:
     #: in Paper Mode at ``initial_equity`` (every firewall rule unchanged) and the equity curve
     #: is stitched non-compounded, so the strategy's edge can still be measured year by year.
     paper_restart_on_demotion: bool = False
+    #: Bar period in minutes (15 = M15, 60 = H1): entries need the very next bar of this size.
+    bar_minutes: int = 15
+    #: Optional firewall overrides (``None`` = RiskConfig default); validated by RiskConfig.
+    vertical_exit_minutes: int | None = None
+    tp_r_multiple: float | None = None
+
+    def risk_config(self) -> RiskConfig:
+        overrides: dict[str, Any] = {}
+        if self.vertical_exit_minutes is not None:
+            overrides["vertical_exit_minutes"] = self.vertical_exit_minutes
+        if self.tp_r_multiple is not None:
+            overrides["tp_r_multiple"] = self.tp_r_multiple
+        return RiskConfig.for_account_mode(self.account_mode, **overrides)
 
     def __post_init__(self) -> None:
         if self.symbol not in INSTRUMENTS:
@@ -128,6 +171,11 @@ class BacktestConfig:
             raise ValueError("initial_equity must be > 0")
         if self.trail_tp_cap_r <= self.trail_activation_r or self.trail_atr_mult <= 0:
             raise ValueError("invalid trailing parameters")
+        if isinstance(self.bar_minutes, bool) or not (
+            isinstance(self.bar_minutes, int) and 1 <= self.bar_minutes <= 1440
+        ):
+            raise ValueError("bar_minutes must be an int in [1, 1440]")
+        self.risk_config()  # fail fast: RiskConfig rejects anything looser than its hard caps
 
 
 @dataclass(slots=True)
@@ -305,7 +353,8 @@ class _Engine:
         self.commission_f = cfg.commission_per_lot * commission_factor
         self.pip_value = _dec(pip_value)
         self.usd_beta = USD_BETA_MAP[cfg.symbol]
-        self.firewall = RiskFirewall(RiskConfig.for_account_mode(cfg.account_mode))
+        self.firewall = RiskFirewall(cfg.risk_config())
+        self.bar_ns = int(pd.Timedelta(minutes=cfg.bar_minutes).value)
         self.vertical_minutes = self.firewall.config.vertical_exit_minutes
         self.halt_dd_pct = min(
             Decimal(str(t)) for t, scale in self.firewall.config.drawdown_tiers if scale == 0
@@ -421,10 +470,14 @@ class _Engine:
         pos.max_favorable_r = max(pos.max_favorable_r, r)
 
     def _take_partial(self, j: int) -> None:
-        """+1R: book the partial at its limit (``SPLIT_50``) and lock the stop at breakeven."""
+        """+1R: book the partial at its limit (``SPLIT_50`` modes only); stop -> breakeven."""
         pos = self.position
         assert pos is not None
-        if pos.partial_mode == PARTIAL_MODE_SPLIT_50 and pos.partial_lots > 0:
+        if (
+            self.cfg.exit_mode.books_partial
+            and pos.partial_mode == PARTIAL_MODE_SPLIT_50
+            and pos.partial_lots > 0
+        ):
             self._close_lots(pos.partial_lots, pos.partial_price)
         pos.partial_done = True
         pos.phase = 2
@@ -441,20 +494,18 @@ class _Engine:
         if d * (px - pos.sl) <= 0:  # (a) gapped through the resting stop: fill at the open
             self._finish(j, px, self._stop_reason())
             return
-        if pos.phase == 1 and d * (px - pos.partial_price) >= 0:  # (b) gapped through +1R
+        locks = self.cfg.exit_mode.locks_breakeven
+        if locks and pos.phase == 1 and d * (px - pos.partial_price) >= 0:  # (b) through +1R
             self._take_partial(j)
         if d * (px - pos.tp) >= 0:  # (c) gapped through the hard TP: limit fill at the TP
             self._finish(j, pos.tp, "TP")
             return
         if self.index[j] >= pos.deadline:  # (d) vertical barrier
-            if (
-                self.cfg.exit_mode is ExitMode.TRAILING_3PHASE
-                and pos.phase >= 2
-                and not pos.extended
-            ):
-                pos.extended = True
-                pos.deadline = pos.entry_time + pd.Timedelta(
-                    minutes=self.cfg.extended_vertical_minutes
+            if self.cfg.exit_mode.trails and pos.phase >= 2 and not pos.extended:
+                pos.extended = True  # once only; an extension never shortens the barrier
+                pos.deadline = max(
+                    pos.deadline,
+                    pos.entry_time + pd.Timedelta(minutes=self.cfg.extended_vertical_minutes),
                 )
             if self.index[j] >= pos.deadline:
                 self._finish(j, px, "TIME")
@@ -470,7 +521,11 @@ class _Engine:
         if d * (worst - pos.sl) <= 0:  # stop first: this bar's favourable extreme is unknown
             self._finish(j, pos.sl, self._stop_reason())
             return
-        if pos.phase == 1 and d * (best - pos.partial_price) >= 0:
+        if (
+            self.cfg.exit_mode.locks_breakeven
+            and pos.phase == 1
+            and d * (best - pos.partial_price) >= 0
+        ):
             self._take_partial(j)
             if d * (worst - pos.sl) <= 0:  # both inside this bar: assume the worse order
                 self._credit_mfe(pos.partial_price)
@@ -485,7 +540,7 @@ class _Engine:
     def _manage_close(self, j: int) -> None:
         """Bar-close bookkeeping for the trailing engine (effective from bar ``j+1``)."""
         pos = self.position
-        if pos is None or self.cfg.exit_mode is not ExitMode.TRAILING_3PHASE:
+        if pos is None or not self.cfg.exit_mode.trails:
             return
         d = pos.direction
         close = self._exit_px(j, "close")
@@ -562,11 +617,12 @@ class _Engine:
         entry = _dec(t["entry_price"])
         sl_distance = _dec(t["sl_distance"])
         tp = _dec(t["broker_hard_tp"])
-        if self.cfg.exit_mode is ExitMode.TRAILING_3PHASE:
+        if self.cfg.exit_mode.trails:
             rounding = ROUND_FLOOR if d == 1 else ROUND_CEILING
             tp = _round_tick(entry + d * _dec(self.cfg.trail_tp_cap_r) * sl_distance, self.tick,
                              rounding)
         lots = _dec(t["lots"])
+        books_partial = self.cfg.exit_mode.books_partial
         vertical = t["vertical_exit_utc"]
         if isinstance(vertical, datetime):
             deadline = pd.Timestamp(vertical)
@@ -582,8 +638,8 @@ class _Engine:
             initial_sl=_dec(t["broker_hard_sl"]),
             tp=tp,
             partial_price=_dec(t["partial_50_price"]),
-            partial_lots=_dec(t["partial_close_lots"]),
-            partial_mode=str(t["partial_mode"]),
+            partial_lots=_dec(t["partial_close_lots"]) if books_partial else _ZERO,
+            partial_mode=str(t["partial_mode"]) if books_partial else PARTIAL_MODE_NONE,
             risk_amount=_dec(t["risk_amount"]),
             risk_pct=float(t["risk_pct"]),
             sl_distance=sl_distance,
@@ -629,7 +685,7 @@ class _Engine:
                     self.consecutive_losses = 0
             self._manage_open(j)
             i = j - 1
-            if i >= 0 and self.signal[i] != 0 and self.ts_ns[j] - self.ts_ns[i] == _BAR_NS:
+            if i >= 0 and self.signal[i] != 0 and self.ts_ns[j] - self.ts_ns[i] == self.bar_ns:
                 self._try_entry(i, j)
             elif i >= 0 and self.signal[i] != 0:
                 self.candidates += 1

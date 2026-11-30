@@ -28,6 +28,7 @@ import pandas as pd
 
 __all__ = [
     "BAR_DELTA",
+    "H1_DELTA",
     "CausalStrategy",
     "SignalCandidate",
     "adx",
@@ -42,6 +43,8 @@ __all__ = [
 ]
 
 BAR_DELTA: Final[pd.Timedelta] = pd.Timedelta(minutes=15)
+#: H1 bar period (Stage 2.1 strategies run on resampled, left-labelled H1 bars).
+H1_DELTA: Final[pd.Timedelta] = pd.Timedelta(hours=1)
 _FLOAT = np.float64
 
 
