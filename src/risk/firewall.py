@@ -6,14 +6,18 @@ There is no randomness, no wall-clock read (``now_utc`` is injected) and no I/O.
 
 Invariants enforced (see ``CLAUDE.md`` / ``AGENTS.md``):
 
-* ZERO Martingale / grid: max one open trade per symbol; size never increases after losses.
+* ZERO Martingale / grid: max one open trade per symbol; risk multipliers never increase as a
+  function of losses.
 * Base risk <= 1.0 % of equity, scaled only *down* by confidence (0.6x..1.0x) and drawdown.
-* Net correlated USD exposure across all open positions <= 1.5 % of equity.
-* Gross open risk (sum of every open trade's risk, hedged or not) <= 3.0 % of equity.
+* Net correlated USD exposure across all open positions <= 1.5 % of *current* equity.
+* Gross open risk (sum of every open trade's cash risk, hedged or not) <= 3.0 % of equity.
 * All-in risk: realised risk = SL loss + round-turn commission, never above the budget.
 * Daily loss kill-switch at -2.0 %; pause after 3 consecutive losses.
 * Drawdown throttle: >=3 % -> 0.5x, >=5 % -> 0.25x, >=8 % -> 0.0x (halt, demote to Paper Mode).
+  Account-level kill-switches are evaluated *before* the signal is parsed, so corrupted signal
+  data can never mask a halt.
 * Spread guard: reject if ``live_spread / sl_distance > 0.12``.
+* Only symbols in ``RiskConfig.symbol_registry`` may trade or be netted.
 * Every approved ticket carries a broker-side hard SL/TP, a 1R (1:1) 50 % partial level and a
   triple-barrier vertical (time) exit. At the broker minimum lot (cannot split 50 %), the
   +1R level instead moves the SL to breakeven (``partial_mode == "BREAKEVEN_ONLY"``).
@@ -21,11 +25,13 @@ Invariants enforced (see ``CLAUDE.md`` / ``AGENTS.md``):
 Units
 -----
 * Every ``*_pct`` value is in **percent** (``1.0`` == 1 %).
-* ``entry_price``, ``atr_14``, ``live_spread`` and ``pip_size`` are in quote price units.
-* ``pip_value_per_lot`` is the account-currency (USD) P&L of a one-pip move for 1.0 lot.
+* ``entry_price``, ``atr_14``, ``live_spread``, ``pip_size`` and ``tick_size`` are in quote
+  price units. ``entry_price`` is the *executable* quote: Ask for a BUY, Bid for a SELL.
+* ``pip_value_per_lot`` is the account-currency P&L of a one-pip move for 1.0 lot at entry.
 
-All money / price arithmetic uses :class:`decimal.Decimal` built from ``str(float)`` so that
-lot flooring and tick rounding are exact (no binary floating-point drift).
+All money / price arithmetic uses :class:`decimal.Decimal` built from ``str(float)`` inside an
+isolated 28-digit context, so lot flooring and tick rounding are exact and immune to the
+caller's ambient ``decimal`` settings.
 """
 
 from __future__ import annotations
@@ -35,7 +41,17 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from decimal import (
+    ROUND_CEILING,
+    ROUND_FLOOR,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
 from enum import StrEnum
 from typing import Any, Final
 
@@ -94,7 +110,8 @@ DEFAULT_VERTICAL_EXIT_MINUTES: Final[int] = 240
 _MAX_VERTICAL_EXIT_MINUTES: Final[int] = 1440
 _MAX_PRICE_DECIMALS: Final[int] = 10
 
-#: USD beta of a LONG position: ``-1`` => long the symbol is short USD, ``+1`` => long USD.
+#: Default symbol registry: USD beta of a LONG position (``-1`` => long the symbol is short
+#: USD, ``+1`` => long USD). Only registered symbols may trade or be netted.
 USD_BETA_MAP: Final[Mapping[str, int]] = {
     "XAUUSD": -1,
     "EURUSD": -1,
@@ -107,6 +124,19 @@ _SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z0-9]{3,12}$")
 _HUNDRED: Final[Decimal] = Decimal(100)
 _ZERO: Final[Decimal] = Decimal(0)
 _ONE: Final[Decimal] = Decimal(1)
+
+#: Isolated arithmetic context: the caller's ambient ``decimal`` context (e.g. ``prec=4``)
+#: must never distort sizing or let a cap be bypassed.
+_DECIMAL_CTX: Final[Context] = Context(
+    prec=28,
+    rounding=ROUND_HALF_EVEN,
+    Emin=-999_999,
+    Emax=999_999,
+    capitals=1,
+    clamp=0,
+    flags=[],
+    traps=[InvalidOperation, DivisionByZero, Overflow],
+)
 
 
 class RejectCode(StrEnum):
@@ -153,7 +183,7 @@ class _InvalidInputError(ValueError):
 
 
 # --------------------------------------------------------------------------------------------
-# Numeric helpers
+# Numeric helpers (callers are responsible for running inside ``_DECIMAL_CTX``)
 # --------------------------------------------------------------------------------------------
 def _to_decimal(name: str, value: object) -> Decimal:
     """Convert a real, finite number to ``Decimal`` exactly as it prints (``str(float)``)."""
@@ -193,18 +223,6 @@ def _direction(name: str, value: object) -> int:
     if d not in (1, -1):
         raise _InvalidInputError(f"{name} must be +1 or -1, got {d}")
     return d
-
-
-def _usd_beta(name: str, value: object, symbol: str) -> int:
-    beta = _strict_int(name, value)
-    if beta not in (-1, 0, 1):
-        raise _InvalidInputError(f"{name} must be -1, 0 or +1, got {beta}")
-    expected = USD_BETA_MAP.get(symbol)
-    if expected is not None and beta != expected:
-        raise _InvalidInputError(
-            f"{name} for {symbol} must be {expected:+d} (long-position USD beta), got {beta:+d}"
-        )
-    return beta
 
 
 def _symbol(name: str, value: object) -> str:
@@ -262,6 +280,9 @@ class RiskConfig:
     min_lot: float = 0.01
     max_lot: float = 50.0
     allow_breakeven_only_at_min_lot: bool = True
+    #: Strict allowlist of ``(symbol, long-position USD beta)``. Broker aliases (``EURUSDm``,
+    #: ``EURUSD.r``...) must be registered explicitly; unknown symbols are rejected.
+    symbol_registry: tuple[tuple[str, int], ...] = tuple(USD_BETA_MAP.items())
 
     @classmethod
     def for_account_mode(cls, mode: AccountMode, **overrides: Any) -> RiskConfig:
@@ -270,6 +291,10 @@ class RiskConfig:
         return cls(**{**preset, **overrides})
 
     def __post_init__(self) -> None:
+        with localcontext(_DECIMAL_CTX):
+            self._validate()
+
+    def _validate(self) -> None:
         base = _cfg_dec("base_risk_pct", self.base_risk_pct)
         _require(
             _ZERO < base <= Decimal(str(HARD_MAX_BASE_RISK_PCT)),
@@ -351,6 +376,7 @@ class RiskConfig:
             max_lot >= min_lot and _is_multiple(max_lot, step),
             f"max_lot must be >= min_lot and a multiple of lot_step, got {self.max_lot}",
         )
+        self._validate_symbol_registry()
 
     def _validate_drawdown_tiers(self) -> None:
         tiers = self.drawdown_tiers
@@ -379,10 +405,37 @@ class RiskConfig:
             prev_threshold, prev_scale = threshold, scale
         _require(prev_scale == _ZERO, "final drawdown tier must halt trading (scale 0.0)")
 
+    def _validate_symbol_registry(self) -> None:
+        registry = self.symbol_registry
+        _require(
+            isinstance(registry, tuple) and len(registry) > 0,
+            "symbol_registry must be a non-empty tuple of (symbol, usd_beta) pairs",
+        )
+        seen: set[str] = set()
+        for i, entry in enumerate(registry):
+            _require(
+                isinstance(entry, tuple) and len(entry) == 2,
+                f"symbol_registry[{i}] must be a (symbol, usd_beta) pair",
+            )
+            sym, beta = entry
+            _require(
+                isinstance(sym, str) and _SYMBOL_RE.fullmatch(sym) is not None,
+                f"symbol_registry[{i}] symbol must match {_SYMBOL_RE.pattern}, got {sym!r}",
+            )
+            _require(sym not in seen, f"symbol_registry lists {sym!r} more than once")
+            _require(
+                not isinstance(beta, bool) and isinstance(beta, int) and beta in (-1, 0, 1),
+                f"symbol_registry[{i}] usd_beta must be -1, 0 or +1, got {beta!r}",
+            )
+            seen.add(sym)
+
 
 @dataclass(slots=True)
 class TradeSignal:
     """A candidate trade. Only ``meta_prob`` comes from ML; the rest is market/strategy data.
+
+    ``entry_price`` MUST be the executable quote: the **Ask** for a BUY (``direction=+1``) and
+    the **Bid** for a SELL (``direction=-1``). Prefer :meth:`from_bid_ask`, which enforces this.
 
     Deliberately *not* self-validating: corrupted feed data must reach the firewall so it can be
     rejected fail-closed with an auditable reason, rather than crashing upstream.
@@ -390,26 +443,80 @@ class TradeSignal:
 
     symbol: str
     direction: int  # +1 long, -1 short
-    entry_price: float
+    entry_price: float  # executable quote: Ask for BUY, Bid for SELL
     atr_14: float
     live_spread: float  # price units (ask - bid)
-    pip_value_per_lot: float  # USD per pip per 1.0 lot
+    pip_value_per_lot: float  # account currency per pip per 1.0 lot, at entry
     meta_prob: float  # calibrated setup probability from the ML meta-model, in [0, 1]
-    usd_beta: int  # USD beta of a LONG in this symbol: -1, 0, +1
+    usd_beta: int  # USD beta of a LONG in this symbol: -1, 0, +1 (must match the registry)
     is_news_blackout: bool  # news / rollover window flag from src.macro
-    price_decimals: int  # broker quote precision (tick = 10 ** -price_decimals)
+    price_decimals: int  # broker quote precision
     pip_size: float  # price units per pip (e.g. 0.0001 EURUSD, 0.01 USDJPY, 0.1 XAUUSD)
     commission_per_lot: float = 0.0  # round-turn commission, account currency per 1.0 lot
+    tick_size: float | None = None  # executable tick; None => 10 ** -price_decimals
+
+    @classmethod
+    def from_bid_ask(
+        cls,
+        *,
+        symbol: str,
+        direction: int,
+        bid: float,
+        ask: float,
+        atr_14: float,
+        pip_value_per_lot: float,
+        meta_prob: float,
+        usd_beta: int,
+        is_news_blackout: bool,
+        price_decimals: int,
+        pip_size: float,
+        commission_per_lot: float = 0.0,
+        tick_size: float | None = None,
+    ) -> TradeSignal:
+        """Build a signal from a raw quote: entry = Ask (BUY) / Bid (SELL), spread = Ask - Bid.
+
+        Raises ``ValueError`` on a non-finite, non-positive or crossed (``ask < bid``) quote.
+        """
+        with localcontext(_DECIMAL_CTX):
+            try:
+                bid_d = _positive("bid", bid)
+                ask_d = _positive("ask", ask)
+                d = _direction("direction", direction)
+            except _InvalidInputError as exc:
+                raise ValueError(str(exc)) from None
+            if ask_d < bid_d:
+                raise ValueError(f"crossed quote: ask {ask} < bid {bid}")
+            entry = ask_d if d == 1 else bid_d
+            spread = ask_d - bid_d  # exact decimal subtraction (no 1.08502-1.0849 drift)
+        return cls(
+            symbol=symbol,
+            direction=d,
+            entry_price=float(entry),
+            atr_14=atr_14,
+            live_spread=float(spread),
+            pip_value_per_lot=pip_value_per_lot,
+            meta_prob=meta_prob,
+            usd_beta=usd_beta,
+            is_news_blackout=is_news_blackout,
+            price_decimals=price_decimals,
+            pip_size=pip_size,
+            commission_per_lot=commission_per_lot,
+            tick_size=tick_size,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class OpenPosition:
-    """An open trade as seen by the portfolio-level checks."""
+    """An open trade as seen by the portfolio-level checks.
+
+    Stores *cash* risk (``risk_amount``, account currency); its percentage is always recomputed
+    against current equity, so exposure caps tighten as equity falls.
+    """
 
     symbol: str
     direction: int
     usd_beta: int
-    risk_pct: float  # risk at entry as % of equity (from the approved ticket)
+    risk_amount: float  # cash at risk to the hard SL (incl. commission), account currency
 
     @classmethod
     def from_ticket(cls, ticket: Mapping[str, Any]) -> OpenPosition:
@@ -418,7 +525,7 @@ class OpenPosition:
             symbol=str(ticket["symbol"]),
             direction=int(ticket["direction"]),
             usd_beta=int(ticket["usd_beta"]),
-            risk_pct=float(ticket["risk_pct"]),
+            risk_amount=float(ticket["risk_amount"]),
         )
 
 
@@ -464,10 +571,10 @@ class _Signal:
 @dataclass(frozen=True, slots=True)
 class _Portfolio:
     equity: Decimal
-    peak_equity: Decimal
+    peak_equity: Decimal  # effective: max(peak, equity, daily_start)
     daily_start_equity: Decimal
     consecutive_losses: int
-    positions: tuple[tuple[str, int, int, Decimal], ...]  # (symbol, direction, beta, risk_pct)
+    positions: tuple[tuple[str, int, int, Decimal], ...]  # (symbol, direction, beta, risk_amt)
 
 
 def _reject(code: RejectCode, detail: str, *, demote_to_paper: bool = False) -> RiskDecision:
@@ -499,6 +606,7 @@ class RiskFirewall:
         "_max_usd_pct",
         "_min_lot",
         "_prob_floor",
+        "_registry",
         "_sl_atr_mult",
         "_tp_r",
     )
@@ -521,51 +629,55 @@ class RiskFirewall:
         self._lot_step = Decimal(str(cfg.lot_step))
         self._min_lot = Decimal(str(cfg.min_lot))
         self._max_lot = Decimal(str(cfg.max_lot))
+        self._registry: Mapping[str, int] = dict(cfg.symbol_registry)
 
     @property
     def config(self) -> RiskConfig:
         return self._cfg
 
     # ---- public deterministic building blocks --------------------------------------------
-    def confidence_scale(self, meta_prob: float) -> Decimal:
+    def confidence_scale(self, meta_prob: float | Decimal) -> Decimal:
         """Map ``meta_prob`` to a risk multiplier in ``[0.6, 1.0]`` (``0`` below the floor).
 
         Linear from 0.6x at ``meta_prob_floor`` to 1.0x at ``meta_prob_full_size``; clamped so it
         can never exceed 1.0x.
         """
-        p = _to_decimal("meta_prob", meta_prob)
-        if p < _ZERO or p > _ONE:
-            raise ValueError(f"meta_prob must be in [0, 1], got {meta_prob!r}")
-        if p < self._prob_floor:
-            return _ZERO
-        span = MAX_CONFIDENCE_SCALE - MIN_CONFIDENCE_SCALE
-        scale = MIN_CONFIDENCE_SCALE + span * (p - self._prob_floor) / (
-            self._full_prob - self._prob_floor
-        )
-        return min(scale, MAX_CONFIDENCE_SCALE)
+        with localcontext(_DECIMAL_CTX):
+            p = _to_decimal("meta_prob", meta_prob)
+            if p < _ZERO or p > _ONE:
+                raise ValueError(f"meta_prob must be in [0, 1], got {meta_prob!r}")
+            if p < self._prob_floor:
+                return _ZERO
+            span = MAX_CONFIDENCE_SCALE - MIN_CONFIDENCE_SCALE
+            scale = MIN_CONFIDENCE_SCALE + span * (p - self._prob_floor) / (
+                self._full_prob - self._prob_floor
+            )
+            return min(scale, MAX_CONFIDENCE_SCALE)
 
     def drawdown_scale(self, drawdown_pct: Decimal) -> Decimal:
         """Risk multiplier for a peak-to-trough drawdown (in %). ``0`` means HALT."""
-        scale = _ONE
-        for threshold, tier_scale in self._dd_tiers:
-            if drawdown_pct >= threshold:
-                scale = tier_scale
-        return scale
+        with localcontext(_DECIMAL_CTX):
+            scale = _ONE
+            for threshold, tier_scale in self._dd_tiers:
+                if drawdown_pct >= threshold:
+                    scale = tier_scale
+            return scale
 
-    @staticmethod
-    def net_usd_exposure_pct(positions: Sequence[OpenPosition]) -> Decimal:
-        """Signed net USD exposure (% of equity): sum of ``direction * usd_beta * risk_pct``.
+    def net_usd_exposure_pct(self, positions: Sequence[OpenPosition], equity: float) -> Decimal:
+        """Signed net USD exposure as % of *current* ``equity``.
 
-        Negative = net short USD, positive = net long USD.
+        Sum of ``direction * usd_beta * risk_amount / equity * 100``. Negative = net short USD,
+        positive = net long USD. Unregistered symbols or mismatched betas raise ``ValueError``.
         """
-        total = _ZERO
-        for i, pos in enumerate(positions):
-            total += (
-                _direction(f"open_positions[{i}].direction", pos.direction)
-                * _usd_beta(f"open_positions[{i}].usd_beta", pos.usd_beta, pos.symbol)
-                * _non_negative(f"open_positions[{i}].risk_pct", pos.risk_pct)
-            )
-        return total
+        with localcontext(_DECIMAL_CTX):
+            eq = _positive("equity", equity)
+            total = _ZERO
+            for i, pos in enumerate(positions):
+                _, beta = self._registered(f"open_positions[{i}].", pos.symbol, pos.usd_beta)
+                d = _direction(f"open_positions[{i}].direction", pos.direction)
+                amt = _non_negative(f"open_positions[{i}].risk_amount", pos.risk_amount)
+                total += d * beta * amt / eq * _HUNDRED
+            return total
 
     # ---- main entry point ----------------------------------------------------------------
     def evaluate(
@@ -577,13 +689,31 @@ class RiskFirewall:
     ) -> RiskDecision:
         """Approve (with a broker ticket) or reject a trade. Never raises; fails closed."""
         try:
-            return self._evaluate(signal, portfolio, now_utc)
+            with localcontext(_DECIMAL_CTX):
+                return self._evaluate(signal, portfolio, now_utc)
         except _InvalidInputError as exc:
             return _reject(RejectCode.INVALID_INPUT, str(exc))
         except Exception as exc:  # fail closed on anything unexpected
             return _reject(RejectCode.INTERNAL_ERROR, f"{type(exc).__name__}: {exc}")
 
     # ---- validation ----------------------------------------------------------------------
+    def _registered(self, prefix: str, symbol: object, usd_beta: object) -> tuple[str, int]:
+        """Strict allowlist: symbol must be registered and ``usd_beta`` must match it."""
+        sym = _symbol(f"{prefix}symbol", symbol)
+        expected = self._registry.get(sym)
+        if expected is None:
+            raise _InvalidInputError(
+                f"{prefix}symbol {sym!r} is not in the symbol registry "
+                "(register broker aliases explicitly)"
+            )
+        beta = _strict_int(f"{prefix}usd_beta", usd_beta)
+        if beta != expected:
+            raise _InvalidInputError(
+                f"{prefix}usd_beta for {sym} must be {expected:+d} per the symbol registry, "
+                f"got {beta:+d}"
+            )
+        return sym, beta
+
     @staticmethod
     def _validate_now(now_utc: object) -> datetime:
         if not isinstance(now_utc, datetime):
@@ -592,8 +722,7 @@ class RiskFirewall:
             raise _InvalidInputError("now_utc must be timezone-aware (UTC)")
         return now_utc.astimezone(UTC)
 
-    @staticmethod
-    def _validate_portfolio(portfolio: object) -> _Portfolio:
+    def _validate_portfolio(self, portfolio: object) -> _Portfolio:
         if not isinstance(portfolio, PortfolioState):
             raise _InvalidInputError(
                 f"portfolio must be a PortfolioState, got {type(portfolio).__name__}"
@@ -615,7 +744,7 @@ class RiskFirewall:
                 raise _InvalidInputError(
                     f"open_positions[{i}] must be an OpenPosition, got {type(pos).__name__}"
                 )
-            sym = _symbol(f"open_positions[{i}].symbol", pos.symbol)
+            sym, beta = self._registered(f"open_positions[{i}].", pos.symbol, pos.usd_beta)
             if sym in seen:
                 # The book itself already violates max-1-per-symbol: refuse to trade on it.
                 raise _InvalidInputError(f"open_positions holds {sym} more than once")
@@ -624,30 +753,33 @@ class RiskFirewall:
                 (
                     sym,
                     _direction(f"open_positions[{i}].direction", pos.direction),
-                    _usd_beta(f"open_positions[{i}].usd_beta", pos.usd_beta, sym),
-                    _non_negative(f"open_positions[{i}].risk_pct", pos.risk_pct),
+                    beta,
+                    _non_negative(f"open_positions[{i}].risk_amount", pos.risk_amount),
                 )
             )
-        # A stale high-water mark below current equity simply means a new high: dd = 0.
+        # The high-water mark can never be below today's start or current equity: a stale peak
+        # must not hide an intraday drawdown (or report a negative one).
         return _Portfolio(
             equity=equity,
-            peak_equity=max(peak, equity),
+            peak_equity=max(peak, equity, daily_start),
             daily_start_equity=daily_start,
             consecutive_losses=losses,
             positions=tuple(positions),
         )
 
-    @staticmethod
-    def _validate_signal(signal: object) -> _Signal:
+    def _validate_signal(self, signal: object) -> _Signal:
         if not isinstance(signal, TradeSignal):
             raise _InvalidInputError(f"signal must be a TradeSignal, got {type(signal).__name__}")
-        symbol = _symbol("symbol", signal.symbol)
+        symbol, usd_beta = self._registered("", signal.symbol, signal.usd_beta)
         decimals = _strict_int("price_decimals", signal.price_decimals)
         if not 0 <= decimals <= _MAX_PRICE_DECIMALS:
             raise _InvalidInputError(
                 f"price_decimals must be in [0, {_MAX_PRICE_DECIMALS}], got {decimals}"
             )
-        tick = _ONE.scaleb(-decimals)
+        if signal.tick_size is None:
+            tick = _ONE.scaleb(-decimals)
+        else:
+            tick = _positive("tick_size", signal.tick_size)
         entry = _positive("entry_price", signal.entry_price)
         if _round_to_tick(entry, tick, ROUND_FLOOR) != entry:
             raise _InvalidInputError(
@@ -668,7 +800,7 @@ class RiskFirewall:
             live_spread=_non_negative("live_spread", signal.live_spread),
             pip_value_per_lot=_positive("pip_value_per_lot", signal.pip_value_per_lot),
             meta_prob=prob,
-            usd_beta=_usd_beta("usd_beta", signal.usd_beta, symbol),
+            usd_beta=usd_beta,
             is_news_blackout=signal.is_news_blackout,
             price_decimals=decimals,
             pip_size=_positive("pip_size", signal.pip_size),
@@ -676,12 +808,13 @@ class RiskFirewall:
             tick=tick,
         )
 
-    # ---- core logic ----------------------------------------------------------------------
+    # ---- core logic (always runs inside _DECIMAL_CTX) ------------------------------------
     def _evaluate(self, signal: object, portfolio: object, now_utc: object) -> RiskDecision:
         now = self._validate_now(now_utc)
         pf = self._validate_portfolio(portfolio)
-        sig = self._validate_signal(signal)
 
+        # Account-level kill-switches run BEFORE the signal is parsed, so a corrupted signal can
+        # never turn a mandatory halt / Paper-Mode demotion into a mere INVALID_INPUT.
         # 1. Peak-to-trough drawdown throttle (8 % => hard halt + demote to Paper Mode).
         drawdown_pct = (pf.peak_equity - pf.equity) / pf.peak_equity * _HUNDRED
         dd_scale = self.drawdown_scale(drawdown_pct)
@@ -708,6 +841,8 @@ class RiskFirewall:
                 f"{pf.consecutive_losses} consecutive losses >= {self._cfg.max_consecutive_losses}",
             )
 
+        sig = self._validate_signal(signal)
+
         # 4. News / rollover blackout.
         if sig.is_news_blackout:
             return _reject(RejectCode.NEWS_BLACKOUT, f"{sig.symbol} inside news/rollover window")
@@ -725,7 +860,7 @@ class RiskFirewall:
                 RejectCode.META_PROB_BELOW_FLOOR,
                 f"meta_prob {sig.meta_prob} < floor {self._prob_floor}",
             )
-        conf_scale = self.confidence_scale(float(sig.meta_prob))
+        conf_scale = self.confidence_scale(sig.meta_prob)
 
         # 7. Triple-barrier price levels. SL rounded AWAY from entry, TP/partial TOWARD entry;
         #    long rounds down, short rounds up, which satisfies both rules.
@@ -739,6 +874,10 @@ class RiskFirewall:
         sl_distance = abs(entry - sl)  # final distance actually used for sizing
         partial = _round_to_tick(entry + d * PARTIAL_R_MULTIPLE * sl_distance, sig.tick, rounding)
         tp = _round_to_tick(entry + d * self._tp_r * sl_distance, sig.tick, rounding)
+        if partial <= 0 or tp <= 0:
+            raise _InvalidInputError(
+                f"non-positive barrier: partial {partial}, take-profit {tp} (entry {entry})"
+            )
         if d * (tp - partial) <= 0:
             raise _InvalidInputError("take-profit collapses onto the 1:1 partial level")
 
@@ -751,10 +890,14 @@ class RiskFirewall:
             )
 
         # 9. Position sizing (all-in: SL loss + round-turn commission). Floor to lot step,
-        #    never round risk up.
+        #    never round risk up. For USD-base pairs (USDJPY, USDCHF) the USD value of a pip
+        #    is ``pip / price``: value the stop conservatively at the worse of entry and SL.
+        sl_pip_value = sig.pip_value_per_lot
+        if sig.usd_beta == 1:
+            sl_pip_value = max(sig.pip_value_per_lot, sig.pip_value_per_lot * (entry / sl))
         effective_risk_pct = self._base_risk_pct * conf_scale * dd_scale
         risk_budget = pf.equity * effective_risk_pct / _HUNDRED
-        sl_loss_per_lot = sl_distance / sig.pip_size * sig.pip_value_per_lot
+        sl_loss_per_lot = sl_distance / sig.pip_size * sl_pip_value
         risk_per_lot = sl_loss_per_lot + sig.commission_per_lot
         raw_lots = risk_budget / risk_per_lot
         lots = min(_floor_to_step(raw_lots, self._lot_step), self._max_lot)
@@ -783,8 +926,12 @@ class RiskFirewall:
             # Defensive invariant check (not ``assert``: must survive ``python -O``).
             raise RuntimeError("sizing invariant violated: realised risk exceeds budget")
 
+        # Open positions are re-priced against CURRENT equity (cash risk / equity), so the
+        # caps tighten automatically as equity falls.
+        live = tuple((pd, beta, amt / pf.equity * _HUNDRED) for _, pd, beta, amt in pf.positions)
+
         # 10. Gross open risk cap: hedged books still stack real loss potential.
-        gross_risk_before = sum((rp for _, _, _, rp in pf.positions), start=_ZERO)
+        gross_risk_before = sum((pct for _, _, pct in live), start=_ZERO)
         gross_risk_after = gross_risk_before + risk_pct
         if gross_risk_after > self._max_gross_risk_pct:
             return _reject(
@@ -794,7 +941,7 @@ class RiskFirewall:
             )
 
         # 11. Correlated net USD exposure cap.
-        exposure_before = sum((pd * beta * rp for _, pd, beta, rp in pf.positions), start=_ZERO)
+        exposure_before = sum((pd * beta * pct for pd, beta, pct in live), start=_ZERO)
         trade_exposure = d * sig.usd_beta * risk_pct
         exposure_after = exposure_before + trade_exposure
         if abs(exposure_after) > self._max_usd_pct:
@@ -819,7 +966,9 @@ class RiskFirewall:
             "partial_mode": partial_mode,
             "vertical_exit_utc": vertical_exit,
             "price_decimals": sig.price_decimals,
+            "tick_size": float(sig.tick),
             "sl_distance": float(sl_distance),
+            "sl_pip_value": float(sl_pip_value),
             "sl_loss_amount": float(sl_loss_amount),
             "commission_amount": float(commission_amount),
             "risk_amount": float(risk_amount),
@@ -836,6 +985,10 @@ class RiskFirewall:
             "net_usd_exposure_before_pct": float(exposure_before),
             "net_usd_exposure_after_pct": float(exposure_after),
         }
+        # Decimal is unbounded but the broker contract is IEEE floats: never emit inf/nan.
+        for key, value in ticket.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                raise _InvalidInputError(f"ticket field {key!r} is not finite ({value!r})")
         return RiskDecision(
             approved=True,
             reason=(

@@ -25,8 +25,10 @@ configured **tighter** than these limits — any looser value raises `ValueError
 No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 
 ### 1. Position structure
-- **ZERO Martingale.** Position size must never increase after a loss. Losses can only *reduce*
-  or *pause* risk.
+- **ZERO Martingale.** Risk multipliers never increase *as a function of losses*: losses can
+  only *reduce* (drawdown throttle) or *pause* (kill-switches) risk. For identical signal inputs,
+  size after a loss is never larger — it strictly shrinks as equity falls, because risk is a
+  percentage of current equity.
 - **ZERO grid / averaging.** No adding to, averaging into, or layering a position.
 - **Max 1 open trade per symbol** (either direction — no same-symbol hedging either).
 
@@ -36,19 +38,30 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 - **Deterministic confidence scaling:** `meta_prob` maps linearly from `0.6×` (at the floor) to
   `1.0×` (at `meta_prob_full_size`, default 0.80), clamped — **never above 1.0×**.
 - **AI meta-probability floor: 0.62.** Below it, no trade. The floor may be raised, never lowered.
-- **Net correlated USD exposure ≤ 1.5 %** of equity across all open positions in
-  XAUUSD, EURUSD, GBPUSD, USDJPY, USDCHF.
-  - Signed exposure per position = `direction × usd_beta × risk_pct`.
+- **Strict symbol allowlist:** only symbols in `RiskConfig.symbol_registry` (default XAUUSD,
+  EURUSD, GBPUSD, USDJPY, USDCHF with their USD betas) may trade or appear in the open book.
+  Broker aliases (`EURUSDm`, `EURUSD.r`, …) must be registered explicitly with their beta; any
+  unregistered symbol or mismatched `usd_beta` is rejected as `INVALID_INPUT`, so fake betas can
+  never be used to "net" exposure away.
+- **Exposure uses live equity:** open positions store *cash* risk (`OpenPosition.risk_amount`);
+  their % is always recomputed as `risk_amount / current_equity × 100`, so caps tighten as
+  equity falls (a stale entry-time % is never used).
+- **Net correlated USD exposure ≤ 1.5 %** of current equity across all open positions.
+  - Signed exposure per position = `direction × usd_beta × risk_amount / equity × 100`.
   - `usd_beta` of a LONG: XAUUSD / EURUSD / GBPUSD = `-1` (short USD); USDJPY / USDCHF = `+1`
     (long USD). Offsetting USD trades net against each other.
   - A trade is rejected if `|net exposure after the trade| > 1.5 %`.
-- **Gross open risk ≤ 3.0 %** of equity: the *unsigned* sum of every open trade's `risk_pct`
-  plus the new trade. Enforced even when net USD exposure is hedged to 0 % — offsetting pairs
+- **Gross open risk ≤ 3.0 %** of current equity: the *unsigned* sum of every open trade's live
+  risk % plus the new trade. Enforced even when net USD exposure is hedged to 0 % — offsetting pairs
   still stack real loss potential (gaps, decorrelation, slippage). Rejected as `GROSS_RISK_CAP`.
 - **All-in risk (commission included):**
   `risk_per_lot = sl_distance / pip_size × pip_value_per_lot + commission_per_lot`
   (round-turn commission, account currency per 1.0 lot). Realised risk = SL loss + commission
   and must never exceed the risk budget or the 1.0 % base cap.
+- **USD-base pairs (USDJPY, USDCHF; `usd_beta = +1`):** the USD value of a pip is
+  `pip / price`, so it is valued conservatively at the stop:
+  `sl_pip_value = max(pip_value_per_lot, pip_value_per_lot × entry / sl)`, and
+  `risk_per_lot` uses `sl_pip_value`. A long USDJPY stop-out can never exceed the USD budget.
 
 ### 3. Kill-switches and throttles
 - **Daily loss kill-switch:** halt new trades when daily P&L ≤ **-2.0 %** of the day's start equity.
@@ -60,17 +73,29 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
   | `≥ 3 %`  | 0.5× |
   | `≥ 5 %`  | 0.25× |
   | `≥ 8 %`  | **0.0× — HALT and demote to Paper Mode** |
+- **The 8 % halt is unstoppable:** the effective high-water mark is
+  `max(peak_equity, equity, daily_start_equity)` (a stale peak can never hide an intraday
+  drawdown), and the drawdown / daily-loss / consecutive-loss checks run **before** the signal is
+  parsed — a corrupted signal can never turn `DRAWDOWN_HALT` (`demote_to_paper=True`) into a
+  plain `INVALID_INPUT`.
 
 ### 4. Microstructure
 - **Spread guard:** abort any trade if `live_spread / sl_distance > 0.12` (12 %).
 - **News / rollover blackout:** no new trades while `is_news_blackout` is set.
+- **Executable quote contract:** `TradeSignal.entry_price` MUST be the executable price — the
+  **Ask for a BUY**, the **Bid for a SELL**. Use `TradeSignal.from_bid_ask(...)`, which sets it
+  and computes `live_spread = ask - bid` with exact decimal subtraction.
+- **Tick grid:** `TradeSignal.tick_size` (e.g. 0.05 on some gold feeds) is used for entry
+  validation and SL/TP/partial rounding; if `None` it defaults to `10 ** -price_decimals`.
 
 ### 5. Order construction (every approved order)
 - **Mandatory broker-side hard SL and hard TP** attached to the order itself (never "mental" or
   client-side-only stops).
 - **Triple-Barrier exit:** upper (TP) + lower (SL) + **vertical time barrier**, default
   **240 minutes** from entry (`vertical_exit_utc`).
-- **1:1 partial booking:** close **50 %** at `+1R` (`partial_50_price`, `partial_mode = "SPLIT_50"`).
+- **1:1 partial booking (`partial_mode = "SPLIT_50"`):** at `+1R` (`partial_50_price`) close
+  `partial_close_lots = floor(lots × 0.5)` to `lot_step`; the remainder (≥ the partial) runs to
+  TP / SL / time barrier.
 - **Min-lot `BREAKEVEN_ONLY`:** if the position is at a size whose 50 % is below `min_lot`
   (e.g. 0.01 lots), and `RiskConfig.allow_breakeven_only_at_min_lot` is True (default), the trade
   is approved with `partial_close_lots = 0.0` and `partial_mode = "BREAKEVEN_ONLY"`: at `+1R` the
@@ -79,6 +104,9 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 - **Lot sizing rounds DOWN** (floor) to the broker `lot_step`, bounded by `min_lot` and
   `max_lot`. Risk is never rounded up. SL prices are rounded *away* from entry and the size is
   computed on the final rounded SL distance, so realised risk ≤ budget.
+- **Barriers must be valid prices:** SL, partial and TP must all be `> 0`, and every float in the
+  ticket must be finite (no `inf` from overflow); otherwise the trade is rejected
+  (`INVALID_INPUT`).
 - **Account modes** (`RiskConfig.for_account_mode`):
   | Mode | lot_step | min_lot | max_lot | Units |
   |------|----------|---------|---------|-------|
@@ -99,7 +127,9 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 ## Engineering rules
 - Python ≥ 3.12, strict type hints (`mypy --strict` clean), no `Any` leaking into risk math.
 - Risk/price arithmetic uses `decimal.Decimal` built from `str(float)`; never compare money with
-  raw float equality.
+  raw float equality. All risk Decimal math runs in an **isolated 28-digit context**
+  (`localcontext`), so a caller's ambient `decimal` settings (e.g. `prec=4`) can never distort
+  sizing or bypass a cap. Never cast a `Decimal` probability through `float`.
 - Reject NaN / ±inf / non-positive equity, ATR, pip size, pip value; probabilities outside `[0, 1]`.
 - Pure functions in `src/risk/`: no I/O, no global mutable state, time is injected (`now_utc`).
 - Every new guardrail ships with unit tests in `tests/`; `pytest -v` must be 100 % green before merge.

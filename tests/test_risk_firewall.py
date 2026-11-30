@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any
 
 import pytest
@@ -248,7 +248,7 @@ class TestGuardrails:
         self, fw: RiskFirewall, existing_direction: int
     ) -> None:
         book = flat_book(
-            open_positions=(OpenPosition("XAUUSD", existing_direction, -1, 0.5),),
+            open_positions=(OpenPosition("XAUUSD", existing_direction, -1, 500.0),),
         )
         d = fw.evaluate(xau_long(), book, now_utc=NOW)
         assert_rejected(d, RejectCode.SYMBOL_ALREADY_OPEN)
@@ -340,7 +340,7 @@ class TestDrawdownThrottle:
 # Correlated USD exposure
 # --------------------------------------------------------------------------------------------
 class TestUsdExposure:
-    XAU_LONG_1PCT = OpenPosition(symbol="XAUUSD", direction=1, usd_beta=-1, risk_pct=1.0)
+    XAU_LONG_1PCT = OpenPosition(symbol="XAUUSD", direction=1, usd_beta=-1, risk_amount=1000.0)
 
     def test_xau_long_plus_eur_long_blocked_at_1_5pct(self, fw: RiskFirewall) -> None:
         # XAU long = -1.000% USD; EUR long sized 6.66 lots * $150 = $999 = -0.999% USD
@@ -362,36 +362,39 @@ class TestUsdExposure:
         assert_rejected(d, RejectCode.USD_EXPOSURE_CAP)
 
     def test_offsetting_usd_trade_nets_exposure(self, fw: RiskFirewall) -> None:
-        # USDJPY long: 1,000 / 195 = 5.128 -> 5.12 lots -> $998.40 = +0.9984% (long USD)
-        # net = -1.0000 + 0.9984 = -0.0016%  -> well inside cap -> APPROVED
+        # USDJPY long, SL 149.700: pip value re-priced at the stop = 6.5 * 150 / 149.7
+        # = 6.51303 -> risk/lot 195.3908 -> 1,000 / 195.39 = 5.118 -> 5.11 lots
+        # -> $998.4469 = +0.998447% (long USD); net = -1.0 + 0.998447 = -0.001553% -> APPROVED
         book = flat_book(open_positions=(self.XAU_LONG_1PCT,))
         t = approved_ticket(fw.evaluate(usdjpy(direction=1), book, now_utc=NOW))
-        assert t["lots"] == 5.12
+        assert t["lots"] == 5.11
         assert t["broker_hard_sl"] == 149.700
         assert t["broker_hard_tp"] == 150.600
-        assert t["risk_amount"] == pytest.approx(998.4)
-        assert t["usd_exposure_pct"] == pytest.approx(0.9984)
+        assert t["risk_amount"] == pytest.approx(998.4468937875751)
+        assert t["usd_exposure_pct"] == pytest.approx(0.9984468937875751)
         assert t["net_usd_exposure_before_pct"] == pytest.approx(-1.0)
-        assert t["net_usd_exposure_after_pct"] == pytest.approx(-0.0016)
+        assert t["net_usd_exposure_after_pct"] == pytest.approx(-0.0015531062124249)
 
     def test_hedge_frees_capacity_for_third_trade(self, fw: RiskFirewall) -> None:
-        # Book: XAU long (-1.0) + USDJPY long (+0.9984) = -0.0016%
-        # EUR long adds -0.999 -> net -1.0006% -> inside 1.5% -> APPROVED
+        # Book: XAU long (-1.0) + USDJPY long (+0.998447) = -0.001553%
+        # EUR long adds -0.999 -> net -1.000553% -> inside 1.5% -> APPROVED
         jpy = approved_ticket(
             fw.evaluate(usdjpy(), flat_book(open_positions=(self.XAU_LONG_1PCT,)), now_utc=NOW)
         )
         book = flat_book(open_positions=(self.XAU_LONG_1PCT, OpenPosition.from_ticket(jpy)))
         t = approved_ticket(fw.evaluate(eur_long(), book, now_utc=NOW))
-        assert t["net_usd_exposure_before_pct"] == pytest.approx(-0.0016)
-        assert t["net_usd_exposure_after_pct"] == pytest.approx(-1.0006)
+        assert t["net_usd_exposure_before_pct"] == pytest.approx(-0.0015531062124249)
+        assert t["net_usd_exposure_after_pct"] == pytest.approx(-1.0005531062124249)
 
-    def test_net_usd_exposure_helper(self) -> None:
+    def test_net_usd_exposure_helper(self, fw: RiskFirewall) -> None:
         positions = [
-            OpenPosition("XAUUSD", 1, -1, 1.0),  # -1.0
-            OpenPosition("USDCHF", 1, 1, 0.5),  # +0.5
-            OpenPosition("GBPUSD", -1, -1, 0.25),  # +0.25 (short GBPUSD = long USD)
+            OpenPosition("XAUUSD", 1, -1, 1000.0),  # -1.0% of 100k
+            OpenPosition("USDCHF", 1, 1, 500.0),  # +0.5%
+            OpenPosition("GBPUSD", -1, -1, 250.0),  # +0.25% (short GBPUSD = long USD)
         ]
-        assert RiskFirewall.net_usd_exposure_pct(positions) == Decimal("-0.25")
+        assert fw.net_usd_exposure_pct(positions, 100_000.0) == Decimal("-0.25")
+        # Same cash risk against half the equity doubles the live exposure.
+        assert fw.net_usd_exposure_pct(positions, 50_000.0) == Decimal("-0.5")
 
 
 # --------------------------------------------------------------------------------------------
@@ -452,8 +455,8 @@ class TestInvalidInputs:
             flat_book(open_positions=(OpenPosition("XAUUSD", 1, -1, math.nan),)),
             flat_book(
                 open_positions=(
-                    OpenPosition("EURUSD", 1, -1, 0.5),
-                    OpenPosition("EURUSD", -1, -1, 0.5),
+                    OpenPosition("EURUSD", 1, -1, 500.0),
+                    OpenPosition("EURUSD", -1, -1, 500.0),
                 )
             ),
         ],
@@ -617,9 +620,9 @@ class TestAccountModes:
 class TestGrossOpenRisk:
     # Gross 1.0 + 0.8 + 0.6 = 2.4%; net USD = -1.0 + 0.8 + 0.6 = +0.4%
     HEDGED_BOOK = (
-        OpenPosition("EURUSD", 1, -1, 1.0),
-        OpenPosition("USDJPY", 1, 1, 0.8),
-        OpenPosition("USDCHF", 1, 1, 0.6),
+        OpenPosition("EURUSD", 1, -1, 1000.0),
+        OpenPosition("USDJPY", 1, 1, 800.0),
+        OpenPosition("USDCHF", 1, 1, 600.0),
     )
 
     def test_fourth_hedged_trade_blocked_by_gross_cap(self, fw: RiskFirewall) -> None:
@@ -633,17 +636,17 @@ class TestGrossOpenRisk:
 
     def test_blocked_even_when_net_usd_is_zero(self, fw: RiskFirewall) -> None:
         book = (
-            OpenPosition("EURUSD", 1, -1, 1.0),
-            OpenPosition("USDJPY", 1, 1, 1.0),
-            OpenPosition("GBPUSD", 1, -1, 0.5),
-            OpenPosition("USDCHF", 1, 1, 0.5),
+            OpenPosition("EURUSD", 1, -1, 1000.0),
+            OpenPosition("USDJPY", 1, 1, 1000.0),
+            OpenPosition("GBPUSD", 1, -1, 500.0),
+            OpenPosition("USDCHF", 1, 1, 500.0),
         )  # gross 3.0%, net 0.0%
-        assert RiskFirewall.net_usd_exposure_pct(book) == Decimal("0")
+        assert fw.net_usd_exposure_pct(book, 100_000.0) == Decimal("0")
         d = fw.evaluate(xau_long(meta_prob=0.62), flat_book(open_positions=book), now_utc=NOW)
         assert_rejected(d, RejectCode.GROSS_RISK_CAP)
 
     def test_gross_fields_on_ticket(self, fw: RiskFirewall) -> None:
-        book = (OpenPosition("USDJPY", 1, 1, 1.0),)
+        book = (OpenPosition("USDJPY", 1, 1, 1000.0),)
         t = approved_ticket(fw.evaluate(xau_long(), flat_book(open_positions=book), now_utc=NOW))
         assert t["gross_open_risk_before_pct"] == pytest.approx(1.0)
         assert t["gross_open_risk_after_pct"] == pytest.approx(1.99)
@@ -684,3 +687,231 @@ class TestCommission:
     def test_invalid_commission_rejected(self, fw: RiskFirewall, bad: float) -> None:
         d = fw.evaluate(eur_short(commission_per_lot=bad), flat_book(), now_utc=NOW)
         assert_rejected(d, RejectCode.INVALID_INPUT)
+
+
+# --------------------------------------------------------------------------------------------
+# Adversarial-audit regressions (#1 - #9)
+# --------------------------------------------------------------------------------------------
+class TestAudit1LiveEquityExposure:
+    def test_from_ticket_stores_cash_risk(self, fw: RiskFirewall) -> None:
+        t = approved_ticket(fw.evaluate(xau_long(), flat_book(), now_utc=NOW))
+        pos = OpenPosition.from_ticket(t)
+        assert pos.risk_amount == 990.0
+        assert pos == OpenPosition("XAUUSD", 1, -1, 990.0)
+
+    def test_net_usd_uses_current_equity_not_entry_pct(self) -> None:
+        # XAU long risking $1,250 (was 1.00% when equity was 125k). Base risk 0.5%.
+        # EUR long: 0.5% budget -> 3.33 lots * $150 -> 0.4995% short USD.
+        fw = RiskFirewall(RiskConfig(base_risk_pct=0.5))
+        book = (OpenPosition("XAUUSD", 1, -1, 1250.0),)
+        # At equity 125k: live -1.0% -> net -1.4992% -> inside 1.5% -> approved.
+        approved_ticket(
+            fw.evaluate(eur_long(), flat_book(125_000.0, open_positions=book), now_utc=NOW)
+        )
+        # At equity 100k the SAME cash risk is -1.25%: stale % would give -1.4995% (pass),
+        # live math gives -1.7495% -> BLOCK.
+        d = fw.evaluate(eur_long(), flat_book(100_000.0, open_positions=book), now_utc=NOW)
+        assert_rejected(d, RejectCode.USD_EXPOSURE_CAP)
+        assert "-1.2500% -> -1.7495%" in d.reason
+
+    def test_gross_risk_uses_current_equity(self, fw: RiskFirewall) -> None:
+        # $2,600 cash risk entered at 130k equity (2.0% then) is 2.6% of 100k now.
+        # New XAU long 0.795% -> live 3.395% > 3.0% (stale 2.795% would have passed).
+        book = (OpenPosition("EURUSD", 1, -1, 1300.0), OpenPosition("USDJPY", 1, 1, 1300.0))
+        d = fw.evaluate(xau_long(meta_prob=0.71), flat_book(open_positions=book), now_utc=NOW)
+        assert_rejected(d, RejectCode.GROSS_RISK_CAP)
+        assert "2.6000% -> 3.3950%" in d.reason
+
+
+class TestAudit2SymbolRegistry:
+    def test_broker_alias_signal_rejected(self, fw: RiskFirewall) -> None:
+        d = fw.evaluate(eur_short(symbol="EURUSDM"), flat_book(), now_utc=NOW)
+        assert_rejected(d, RejectCode.INVALID_INPUT)
+        assert "not in the symbol registry" in d.reason
+
+    def test_broker_alias_open_position_rejected(self, fw: RiskFirewall) -> None:
+        # A fake +1 beta position must not be able to "net" against a real short-USD trade.
+        book = (OpenPosition("EURUSDM", 1, 1, 1000.0),)
+        d = fw.evaluate(xau_long(), flat_book(open_positions=book), now_utc=NOW)
+        assert_rejected(d, RejectCode.INVALID_INPUT)
+
+    def test_unregistered_symbol_with_fake_beta_rejected(self, fw: RiskFirewall) -> None:
+        d = fw.evaluate(xau_long(symbol="XAGUSD", usd_beta=1), flat_book(), now_utc=NOW)
+        assert_rejected(d, RejectCode.INVALID_INPUT)
+
+    def test_explicitly_registered_alias_allowed(self) -> None:
+        registry = (*RiskConfig().symbol_registry, ("EURUSDM", -1))
+        fw = RiskFirewall(RiskConfig(symbol_registry=registry))
+        t = approved_ticket(fw.evaluate(eur_short(symbol="EURUSDM"), flat_book(), now_utc=NOW))
+        assert t["symbol"] == "EURUSDM"
+        d = fw.evaluate(eur_short(symbol="EURUSDM", usd_beta=1), flat_book(), now_utc=NOW)
+        assert_rejected(d, RejectCode.INVALID_INPUT)
+
+    @pytest.mark.parametrize(
+        "registry",
+        [
+            (),
+            (("EURUSD", -1), ("EURUSD", -1)),
+            (("EURUSD", 2),),
+            (("EURUSD", True),),
+            (("eurusd", -1),),
+        ],
+    )
+    def test_invalid_registry_raises(self, registry: tuple[tuple[str, int], ...]) -> None:
+        with pytest.raises(ValueError):
+            RiskConfig(symbol_registry=registry)
+
+
+class TestAudit3ExecutableQuote:
+    QUOTE: dict[str, Any] = {  # noqa: RUF012
+        "symbol": "EURUSD",
+        "bid": 1.08490,
+        "ask": 1.08502,
+        "atr_14": 0.00100,
+        "pip_value_per_lot": 10.0,
+        "meta_prob": 0.80,
+        "usd_beta": -1,
+        "is_news_blackout": False,
+        "price_decimals": 5,
+        "pip_size": 0.0001,
+    }
+
+    def test_buy_uses_ask_and_exact_spread(self, fw: RiskFirewall) -> None:
+        sig = TradeSignal.from_bid_ask(direction=1, **self.QUOTE)
+        assert sig.entry_price == 1.08502
+        assert sig.live_spread == 0.00012  # exact; float 1.08502 - 1.0849 != 0.00012
+        assert 1.08502 - 1.08490 != 0.00012
+        t = approved_ticket(fw.evaluate(sig, flat_book(), now_utc=NOW))
+        assert t["entry_price"] == 1.08502
+        assert t["broker_hard_sl"] == 1.08352
+
+    def test_sell_uses_bid(self) -> None:
+        sig = TradeSignal.from_bid_ask(direction=-1, **self.QUOTE)
+        assert sig.entry_price == 1.08490
+        assert sig.direction == -1
+
+    @pytest.mark.parametrize(
+        ("bid", "ask", "direction"),
+        [(1.0851, 1.0850, 1), (math.nan, 1.0850, 1), (0.0, 1.0850, 1), (1.0849, 1.0850, 0)],
+    )
+    def test_bad_quote_raises(self, bid: float, ask: float, direction: int) -> None:
+        quote = {**self.QUOTE, "bid": bid, "ask": ask}
+        with pytest.raises(ValueError):
+            TradeSignal.from_bid_ask(direction=direction, **quote)
+
+
+class TestAudit4UsdBaseStopConversion:
+    def test_usdjpy_long_valued_at_stop_price(self, fw: RiskFirewall) -> None:
+        # $24k equity, 1% = $240. USDJPY 125.000, pip value $8 (=1000 JPY / 125), SL 124.700.
+        # Naive: 30 pips * $8 = $240/lot -> 1.00 lot, but the real stop-out loss is
+        # 100,000 * 0.300 / 124.7 = $240.58 > budget. Conservative: $8 * 125/124.7 per pip.
+        sig = usdjpy(entry_price=125.0, pip_value_per_lot=8.0)
+        t = approved_ticket(fw.evaluate(sig, flat_book(24_000.0), now_utc=NOW))
+        assert t["sl_pip_value"] == pytest.approx(8.0 * 125.0 / 124.7)
+        assert t["lots"] == 0.99
+        real_stop_loss_usd = t["lots"] * 100_000 * 0.300 / 124.7
+        assert real_stop_loss_usd <= t["risk_budget"] == 240.0
+        assert t["risk_amount"] == pytest.approx(real_stop_loss_usd)
+        assert t["risk_pct"] <= 1.0
+
+    def test_usdjpy_short_keeps_entry_pip_value(self, fw: RiskFirewall) -> None:
+        # Short: SL above entry -> USD pip value at stop is smaller; entry value is the max.
+        sig = usdjpy(direction=-1, entry_price=125.0, pip_value_per_lot=8.0)
+        t = approved_ticket(fw.evaluate(sig, flat_book(24_000.0), now_utc=NOW))
+        assert t["sl_pip_value"] == 8.0
+        assert t["lots"] == 1.0
+        assert t["lots"] * 100_000 * 0.300 / 125.3 <= 240.0
+
+    def test_usd_quote_pairs_unchanged(self, fw: RiskFirewall) -> None:
+        t = approved_ticket(fw.evaluate(eur_short(), flat_book(), now_utc=NOW))
+        assert t["sl_pip_value"] == 10.0
+
+
+class TestAudit5UnstoppableDrawdownHalt:
+    def test_stale_peak_below_daily_start_still_halts(self, fw: RiskFirewall) -> None:
+        # peak_equity is stale (90k) but the day started at 100k: 92k is an 8% drawdown.
+        state = flat_book(92_000.0, peak_equity=90_000.0, daily_start_equity=100_000.0)
+        d = fw.evaluate(xau_long(), state, now_utc=NOW)
+        assert_rejected(d, RejectCode.DRAWDOWN_HALT)
+        assert d.demote_to_paper is True
+
+    @pytest.mark.parametrize(
+        "signal",
+        [xau_long(entry_price=math.nan), xau_long(symbol="EURUSDM"), None],
+    )
+    def test_corrupted_signal_cannot_mask_halt(self, fw: RiskFirewall, signal: Any) -> None:
+        state = flat_book(92_000.0, peak_equity=90_000.0, daily_start_equity=100_000.0)
+        d = fw.evaluate(signal, state, now_utc=NOW)
+        assert_rejected(d, RejectCode.DRAWDOWN_HALT)
+        assert d.demote_to_paper is True
+
+
+class TestAudit6FiniteBarriers:
+    def test_short_tp_at_or_below_zero_rejected(self, fw: RiskFirewall) -> None:
+        # Gold short @30.00, SL distance 15.00: partial 15.00, TP 0.00 -> invalid barrier.
+        d = fw.evaluate(xau_long(direction=-1, entry_price=30.0), flat_book(), now_utc=NOW)
+        assert_rejected(d, RejectCode.INVALID_INPUT)
+        assert "non-positive barrier" in d.reason
+
+    def test_ticket_float_overflow_rejected(self, fw: RiskFirewall) -> None:
+        # TP = 1e308 + 2 * 7.5e307 = 2.5e308 overflows IEEE float -> must not ship inf.
+        sig = xau_long(entry_price=1e308, atr_14=5e307, pip_value_per_lot=1e-300)
+        d = fw.evaluate(sig, flat_book(1e12), now_utc=NOW)
+        assert_rejected(d, RejectCode.INVALID_INPUT)
+        assert "not finite" in d.reason
+
+
+class TestAudit7IsolatedDecimalContext:
+    CASES = (
+        (xau_long(), flat_book(133_333.0)),
+        (eur_short(commission_per_lot=7.0), flat_book(123_456.78)),
+        (eur_short(live_spread=0.00018), flat_book()),
+        (usdjpy(), flat_book(open_positions=(OpenPosition("XAUUSD", 1, -1, 1000.0),))),
+        (eur_long(), flat_book(open_positions=(OpenPosition("XAUUSD", 1, -1, 1000.0),))),
+    )
+
+    def test_ambient_low_precision_cannot_change_decisions(self, fw: RiskFirewall) -> None:
+        baseline = [fw.evaluate(s, p, now_utc=NOW) for s, p in self.CASES]
+        with localcontext() as ctx:
+            ctx.prec = 4
+            ctx.rounding = "ROUND_UP"
+            hostile = [fw.evaluate(s, p, now_utc=NOW) for s, p in self.CASES]
+            assert fw.confidence_scale(0.71) == Decimal("0.8")
+            assert ctx.prec == 4  # caller's context untouched
+        assert hostile == baseline
+        assert [d.approved for d in baseline] == [True, True, True, True, False]
+
+
+class TestAudit8TickSize:
+    def test_gold_005_tick_grid(self, fw: RiskFirewall) -> None:
+        # Entry 2350.55, raw SL 2335.5455 -> floor to 0.05 grid = 2335.50 (dist 15.05)
+        sig = xau_long(entry_price=2350.55, atr_14=10.003, tick_size=0.05)
+        t = approved_ticket(fw.evaluate(sig, flat_book(), now_utc=NOW))
+        assert t["tick_size"] == 0.05
+        assert t["broker_hard_sl"] == 2335.50
+        assert t["partial_50_price"] == 2365.60
+        assert t["broker_hard_tp"] == 2380.65
+        assert t["lots"] == 0.66  # 1,000 / 1,505
+
+    def test_entry_off_custom_tick_rejected(self, fw: RiskFirewall) -> None:
+        sig = xau_long(entry_price=2350.53, tick_size=0.05)
+        assert_rejected(fw.evaluate(sig, flat_book(), now_utc=NOW), RejectCode.INVALID_INPUT)
+
+    @pytest.mark.parametrize("bad", [0.0, -0.05, math.nan, math.inf])
+    def test_invalid_tick_size_rejected(self, fw: RiskFirewall, bad: float) -> None:
+        sig = xau_long(tick_size=bad)
+        assert_rejected(fw.evaluate(sig, flat_book(), now_utc=NOW), RejectCode.INVALID_INPUT)
+
+    def test_default_tick_from_price_decimals(self, fw: RiskFirewall) -> None:
+        t = approved_ticket(fw.evaluate(xau_long(), flat_book(), now_utc=NOW))
+        assert t["tick_size"] == 0.01
+
+
+class TestAudit9DecimalConfidence:
+    def test_decimal_meta_prob_not_rounded_through_float(self, fw: RiskFirewall) -> None:
+        just_below = Decimal("0.61999999999999999999")  # float() would round to 0.62
+        assert float(just_below) == 0.62
+        assert fw.confidence_scale(just_below) == Decimal("0")
+        just_above = Decimal("0.62000000000000000001")
+        assert fw.confidence_scale(just_above) > Decimal("0.6")
+        assert fw.confidence_scale(Decimal("0.71")) == Decimal("0.8")
