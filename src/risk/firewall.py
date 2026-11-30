@@ -9,11 +9,14 @@ Invariants enforced (see ``CLAUDE.md`` / ``AGENTS.md``):
 * ZERO Martingale / grid: max one open trade per symbol; size never increases after losses.
 * Base risk <= 1.0 % of equity, scaled only *down* by confidence (0.6x..1.0x) and drawdown.
 * Net correlated USD exposure across all open positions <= 1.5 % of equity.
+* Gross open risk (sum of every open trade's risk, hedged or not) <= 3.0 % of equity.
+* All-in risk: realised risk = SL loss + round-turn commission, never above the budget.
 * Daily loss kill-switch at -2.0 %; pause after 3 consecutive losses.
 * Drawdown throttle: >=3 % -> 0.5x, >=5 % -> 0.25x, >=8 % -> 0.0x (halt, demote to Paper Mode).
 * Spread guard: reject if ``live_spread / sl_distance > 0.12``.
 * Every approved ticket carries a broker-side hard SL/TP, a 1R (1:1) 50 % partial level and a
-  triple-barrier vertical (time) exit.
+  triple-barrier vertical (time) exit. At the broker minimum lot (cannot split 50 %), the
+  +1R level instead moves the SL to breakeven (``partial_mode == "BREAKEVEN_ONLY"``).
 
 Units
 -----
@@ -42,14 +45,18 @@ __all__ = [
     "HARD_MAX_BASE_RISK_PCT",
     "HARD_MAX_CONSECUTIVE_LOSSES",
     "HARD_MAX_DAILY_LOSS_PCT",
+    "HARD_MAX_GROSS_OPEN_RISK_PCT",
     "HARD_MAX_NET_USD_EXPOSURE_PCT",
     "HARD_MAX_SPREAD_TO_SL_RATIO",
     "HARD_MIN_META_PROB_FLOOR",
     "MAX_CONFIDENCE_SCALE",
     "MIN_CONFIDENCE_SCALE",
     "PARTIAL_CLOSE_FRACTION",
+    "PARTIAL_MODE_BREAKEVEN_ONLY",
+    "PARTIAL_MODE_SPLIT_50",
     "PARTIAL_R_MULTIPLE",
     "USD_BETA_MAP",
+    "AccountMode",
     "OpenPosition",
     "PortfolioState",
     "RejectCode",
@@ -64,6 +71,7 @@ __all__ = [
 # --------------------------------------------------------------------------------------------
 HARD_MAX_BASE_RISK_PCT: Final[float] = 1.0
 HARD_MAX_NET_USD_EXPOSURE_PCT: Final[float] = 1.5
+HARD_MAX_GROSS_OPEN_RISK_PCT: Final[float] = 3.0
 HARD_MAX_DAILY_LOSS_PCT: Final[float] = 2.0
 HARD_MAX_CONSECUTIVE_LOSSES: Final[int] = 3
 HARD_MAX_SPREAD_TO_SL_RATIO: Final[float] = 0.12
@@ -79,6 +87,9 @@ MAX_CONFIDENCE_SCALE: Final[Decimal] = Decimal("1.0")
 #: 1:1 partial booking level (+1R) where 50 % of the position is closed.
 PARTIAL_R_MULTIPLE: Final[Decimal] = Decimal("1")
 PARTIAL_CLOSE_FRACTION: Final[Decimal] = Decimal("0.5")
+#: Ticket ``partial_mode`` values: close 50 % at +1R, or (min-lot only) move SL to breakeven.
+PARTIAL_MODE_SPLIT_50: Final[str] = "SPLIT_50"
+PARTIAL_MODE_BREAKEVEN_ONLY: Final[str] = "BREAKEVEN_ONLY"
 DEFAULT_VERTICAL_EXIT_MINUTES: Final[int] = 240
 _MAX_VERTICAL_EXIT_MINUTES: Final[int] = 1440
 _MAX_PRICE_DECIMALS: Final[int] = 10
@@ -113,7 +124,28 @@ class RejectCode(StrEnum):
     BELOW_MIN_LOT = "BELOW_MIN_LOT"
     PARTIAL_SPLIT_IMPOSSIBLE = "PARTIAL_SPLIT_IMPOSSIBLE"
     USD_EXPOSURE_CAP = "USD_EXPOSURE_CAP"
+    GROSS_RISK_CAP = "GROSS_RISK_CAP"
     INTERNAL_ERROR = "INTERNAL_ERROR"
+
+
+class AccountMode(StrEnum):
+    """Retail account lot conventions (see :meth:`RiskConfig.for_account_mode`).
+
+    * ``STANDARD``: 1.0 lot = 100k units (FX), equity / pip value in account currency.
+    * ``CENT``: cent-lots; equity and ``pip_value_per_lot`` are denominated in USC (cents).
+    * ``UNITS``: size is expressed in raw units; ``pip_value_per_lot`` is per 1 unit.
+    """
+
+    STANDARD = "STANDARD"
+    CENT = "CENT"
+    UNITS = "UNITS"
+
+
+_ACCOUNT_MODE_PRESETS: Final[Mapping[AccountMode, Mapping[str, float]]] = {
+    AccountMode.STANDARD: {"lot_step": 0.01, "min_lot": 0.01, "max_lot": 10.0},
+    AccountMode.CENT: {"lot_step": 0.01, "min_lot": 0.01, "max_lot": 50.0},
+    AccountMode.UNITS: {"lot_step": 1.0, "min_lot": 1.0, "max_lot": 1_000_000.0},
+}
 
 
 class _InvalidInputError(ValueError):
@@ -216,6 +248,7 @@ class RiskConfig:
 
     base_risk_pct: float = HARD_MAX_BASE_RISK_PCT
     max_net_usd_exposure_pct: float = HARD_MAX_NET_USD_EXPOSURE_PCT
+    max_gross_open_risk_pct: float = HARD_MAX_GROSS_OPEN_RISK_PCT
     daily_loss_limit_pct: float = HARD_MAX_DAILY_LOSS_PCT
     max_consecutive_losses: int = HARD_MAX_CONSECUTIVE_LOSSES
     drawdown_tiers: tuple[tuple[float, float], ...] = HARD_DRAWDOWN_TIERS
@@ -228,6 +261,13 @@ class RiskConfig:
     lot_step: float = 0.01
     min_lot: float = 0.01
     max_lot: float = 50.0
+    allow_breakeven_only_at_min_lot: bool = True
+
+    @classmethod
+    def for_account_mode(cls, mode: AccountMode, **overrides: Any) -> RiskConfig:
+        """Build a config with the lot conventions of ``mode``; ``overrides`` win."""
+        preset = _ACCOUNT_MODE_PRESETS[AccountMode(mode)]
+        return cls(**{**preset, **overrides})
 
     def __post_init__(self) -> None:
         base = _cfg_dec("base_risk_pct", self.base_risk_pct)
@@ -240,6 +280,21 @@ class RiskConfig:
             _ZERO < usd <= Decimal(str(HARD_MAX_NET_USD_EXPOSURE_PCT)),
             "max_net_usd_exposure_pct must be in "
             f"(0, {HARD_MAX_NET_USD_EXPOSURE_PCT}], got {self.max_net_usd_exposure_pct}",
+        )
+        gross = _cfg_dec("max_gross_open_risk_pct", self.max_gross_open_risk_pct)
+        _require(
+            _ZERO < gross <= Decimal(str(HARD_MAX_GROSS_OPEN_RISK_PCT)),
+            "max_gross_open_risk_pct must be in "
+            f"(0, {HARD_MAX_GROSS_OPEN_RISK_PCT}], got {self.max_gross_open_risk_pct}",
+        )
+        _require(
+            gross >= base,
+            f"max_gross_open_risk_pct ({self.max_gross_open_risk_pct}) must be >= "
+            f"base_risk_pct ({self.base_risk_pct})",
+        )
+        _require(
+            isinstance(self.allow_breakeven_only_at_min_lot, bool),
+            "allow_breakeven_only_at_min_lot must be a bool",
         )
         daily = _cfg_dec("daily_loss_limit_pct", self.daily_loss_limit_pct)
         _require(
@@ -344,6 +399,7 @@ class TradeSignal:
     is_news_blackout: bool  # news / rollover window flag from src.macro
     price_decimals: int  # broker quote precision (tick = 10 ** -price_decimals)
     pip_size: float  # price units per pip (e.g. 0.0001 EURUSD, 0.01 USDJPY, 0.1 XAUUSD)
+    commission_per_lot: float = 0.0  # round-turn commission, account currency per 1.0 lot
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +457,7 @@ class _Signal:
     is_news_blackout: bool
     price_decimals: int
     pip_size: Decimal
+    commission_per_lot: Decimal
     tick: Decimal
 
 
@@ -436,6 +493,7 @@ class RiskFirewall:
         "_dd_tiers",
         "_full_prob",
         "_lot_step",
+        "_max_gross_risk_pct",
         "_max_lot",
         "_max_spread_ratio",
         "_max_usd_pct",
@@ -452,6 +510,7 @@ class RiskFirewall:
         self._cfg = cfg
         self._base_risk_pct = Decimal(str(cfg.base_risk_pct))
         self._max_usd_pct = Decimal(str(cfg.max_net_usd_exposure_pct))
+        self._max_gross_risk_pct = Decimal(str(cfg.max_gross_open_risk_pct))
         self._daily_limit_pct = Decimal(str(cfg.daily_loss_limit_pct))
         self._dd_tiers = tuple((Decimal(str(t)), Decimal(str(s))) for t, s in cfg.drawdown_tiers)
         self._max_spread_ratio = Decimal(str(cfg.max_spread_to_sl_ratio))
@@ -613,6 +672,7 @@ class RiskFirewall:
             is_news_blackout=signal.is_news_blackout,
             price_decimals=decimals,
             pip_size=_positive("pip_size", signal.pip_size),
+            commission_per_lot=_non_negative("commission_per_lot", signal.commission_per_lot),
             tick=tick,
         )
 
@@ -690,10 +750,12 @@ class RiskFirewall:
                 f"spread/SL = {spread_ratio:.4f} > {self._max_spread_ratio}",
             )
 
-        # 9. Position sizing: floor to lot step, never round risk up.
+        # 9. Position sizing (all-in: SL loss + round-turn commission). Floor to lot step,
+        #    never round risk up.
         effective_risk_pct = self._base_risk_pct * conf_scale * dd_scale
         risk_budget = pf.equity * effective_risk_pct / _HUNDRED
-        risk_per_lot = sl_distance / sig.pip_size * sig.pip_value_per_lot
+        sl_loss_per_lot = sl_distance / sig.pip_size * sig.pip_value_per_lot
+        risk_per_lot = sl_loss_per_lot + sig.commission_per_lot
         raw_lots = risk_budget / risk_per_lot
         lots = min(_floor_to_step(raw_lots, self._lot_step), self._max_lot)
         if lots < self._min_lot:
@@ -703,18 +765,35 @@ class RiskFirewall:
                 f"{self._min_lot}; equity too small for this stop",
             )
         partial_lots = _floor_to_step(lots * PARTIAL_CLOSE_FRACTION, self._lot_step)
+        partial_mode = PARTIAL_MODE_SPLIT_50
         if partial_lots < self._min_lot:
-            return _reject(
-                RejectCode.PARTIAL_SPLIT_IMPOSSIBLE,
-                f"{lots} lots cannot be split into a 50% partial of >= {self._min_lot} lots",
-            )
-        risk_amount = lots * risk_per_lot
+            if not self._cfg.allow_breakeven_only_at_min_lot:
+                return _reject(
+                    RejectCode.PARTIAL_SPLIT_IMPOSSIBLE,
+                    f"{lots} lots cannot be split into a 50% partial of >= {self._min_lot} lots",
+                )
+            # Too small to split: at +1R the execution layer moves SL to breakeven instead.
+            partial_lots = _ZERO
+            partial_mode = PARTIAL_MODE_BREAKEVEN_ONLY
+        sl_loss_amount = lots * sl_loss_per_lot
+        commission_amount = lots * sig.commission_per_lot
+        risk_amount = sl_loss_amount + commission_amount
         risk_pct = risk_amount / pf.equity * _HUNDRED
         if risk_amount > risk_budget or risk_pct > self._base_risk_pct:
             # Defensive invariant check (not ``assert``: must survive ``python -O``).
             raise RuntimeError("sizing invariant violated: realised risk exceeds budget")
 
-        # 10. Correlated net USD exposure cap.
+        # 10. Gross open risk cap: hedged books still stack real loss potential.
+        gross_risk_before = sum((rp for _, _, _, rp in pf.positions), start=_ZERO)
+        gross_risk_after = gross_risk_before + risk_pct
+        if gross_risk_after > self._max_gross_risk_pct:
+            return _reject(
+                RejectCode.GROSS_RISK_CAP,
+                f"gross open risk {gross_risk_before:.4f}% -> {gross_risk_after:.4f}% "
+                f"exceeds {self._max_gross_risk_pct}% cap",
+            )
+
+        # 11. Correlated net USD exposure cap.
         exposure_before = sum((pd * beta * rp for _, pd, beta, rp in pf.positions), start=_ZERO)
         trade_exposure = d * sig.usd_beta * risk_pct
         exposure_after = exposure_before + trade_exposure
@@ -725,7 +804,7 @@ class RiskFirewall:
                 f"exceeds +/-{self._max_usd_pct}% cap",
             )
 
-        # 11. Broker ticket (hard SL/TP attached server-side, 1:1 50% partial, time barrier).
+        # 12. Broker ticket (hard SL/TP attached server-side, 1:1 partial, time barrier).
         vertical_exit = now + timedelta(minutes=self._cfg.vertical_exit_minutes)
         ticket: dict[str, Any] = {
             "symbol": sig.symbol,
@@ -737,9 +816,12 @@ class RiskFirewall:
             "broker_hard_tp": float(tp),
             "partial_50_price": float(partial),
             "partial_close_lots": float(partial_lots),
+            "partial_mode": partial_mode,
             "vertical_exit_utc": vertical_exit,
             "price_decimals": sig.price_decimals,
             "sl_distance": float(sl_distance),
+            "sl_loss_amount": float(sl_loss_amount),
+            "commission_amount": float(commission_amount),
             "risk_amount": float(risk_amount),
             "risk_pct": float(risk_pct),
             "risk_budget": float(risk_budget),
@@ -747,6 +829,8 @@ class RiskFirewall:
             "drawdown_pct": float(drawdown_pct),
             "drawdown_scale": float(dd_scale),
             "spread_to_sl_ratio": float(spread_ratio),
+            "gross_open_risk_before_pct": float(gross_risk_before),
+            "gross_open_risk_after_pct": float(gross_risk_after),
             "usd_beta": sig.usd_beta,
             "usd_exposure_pct": float(trade_exposure),
             "net_usd_exposure_before_pct": float(exposure_before),

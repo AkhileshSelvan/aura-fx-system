@@ -42,6 +42,13 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
   - `usd_beta` of a LONG: XAUUSD / EURUSD / GBPUSD = `-1` (short USD); USDJPY / USDCHF = `+1`
     (long USD). Offsetting USD trades net against each other.
   - A trade is rejected if `|net exposure after the trade| > 1.5 %`.
+- **Gross open risk ≤ 3.0 %** of equity: the *unsigned* sum of every open trade's `risk_pct`
+  plus the new trade. Enforced even when net USD exposure is hedged to 0 % — offsetting pairs
+  still stack real loss potential (gaps, decorrelation, slippage). Rejected as `GROSS_RISK_CAP`.
+- **All-in risk (commission included):**
+  `risk_per_lot = sl_distance / pip_size × pip_value_per_lot + commission_per_lot`
+  (round-turn commission, account currency per 1.0 lot). Realised risk = SL loss + commission
+  and must never exceed the risk budget or the 1.0 % base cap.
 
 ### 3. Kill-switches and throttles
 - **Daily loss kill-switch:** halt new trades when daily P&L ≤ **-2.0 %** of the day's start equity.
@@ -63,11 +70,21 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
   client-side-only stops).
 - **Triple-Barrier exit:** upper (TP) + lower (SL) + **vertical time barrier**, default
   **240 minutes** from entry (`vertical_exit_utc`).
-- **1:1 partial booking:** close **50 %** at `+1R` (`partial_50_price`). If the position is too
-  small to split into two broker-valid lots, the trade is rejected.
-- **Lot sizing rounds DOWN** (floor) to the broker `lot_step` (0.01), bounded by `min_lot` (0.01)
-  and `max_lot` (50.0). Risk is never rounded up. SL prices are rounded *away* from entry and the
-  size is computed on the final rounded SL distance, so realised risk ≤ budget.
+- **1:1 partial booking:** close **50 %** at `+1R` (`partial_50_price`, `partial_mode = "SPLIT_50"`).
+- **Min-lot `BREAKEVEN_ONLY`:** if the position is at a size whose 50 % is below `min_lot`
+  (e.g. 0.01 lots), and `RiskConfig.allow_breakeven_only_at_min_lot` is True (default), the trade
+  is approved with `partial_close_lots = 0.0` and `partial_mode = "BREAKEVEN_ONLY"`: at `+1R` the
+  execution layer **moves the hard SL to breakeven** instead of partial-closing. With the flag
+  False, such trades are rejected (`PARTIAL_SPLIT_IMPOSSIBLE`).
+- **Lot sizing rounds DOWN** (floor) to the broker `lot_step`, bounded by `min_lot` and
+  `max_lot`. Risk is never rounded up. SL prices are rounded *away* from entry and the size is
+  computed on the final rounded SL distance, so realised risk ≤ budget.
+- **Account modes** (`RiskConfig.for_account_mode`):
+  | Mode | lot_step | min_lot | max_lot | Units |
+  |------|----------|---------|---------|-------|
+  | `STANDARD` | 0.01 | 0.01 | 10.0 | equity & pip value in account currency |
+  | `CENT` | 0.01 | 0.01 | 50.0 | equity & `pip_value_per_lot` in USC (cents) |
+  | `UNITS` | 1 | 1 | 1,000,000 | size in raw units; pip value per 1 unit |
 
 ### 6. Anti-leakage (all ML / research / backtest code)
 - **Purged Walk-Forward Validation is mandatory** (purging + embargo around each test fold,

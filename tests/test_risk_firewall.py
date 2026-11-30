@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from src.risk.firewall import (
+    AccountMode,
     OpenPosition,
     PortfolioState,
     RejectCode,
@@ -465,8 +466,9 @@ class TestInvalidInputs:
         d = fw.evaluate(xau_long(), flat_book(500.0), now_utc=NOW)
         assert_rejected(d, RejectCode.BELOW_MIN_LOT)
 
-    def test_position_too_small_to_split_partial(self, fw: RiskFirewall) -> None:
+    def test_position_too_small_to_split_partial_when_breakeven_disabled(self) -> None:
         # $2,000 -> $20 budget -> 0.0133 -> 0.01 lots; 50% = 0.005 < 0.01 -> cannot book partial
+        fw = RiskFirewall(RiskConfig(allow_breakeven_only_at_min_lot=False))
         d = fw.evaluate(xau_long(), flat_book(2_000.0), now_utc=NOW)
         assert_rejected(d, RejectCode.PARTIAL_SPLIT_IMPOSSIBLE)
 
@@ -539,3 +541,146 @@ class TestConfigInvariants:
         cfg = RiskConfig()
         with pytest.raises(AttributeError):
             cfg.base_risk_pct = 5.0  # type: ignore[misc]
+
+
+# --------------------------------------------------------------------------------------------
+# Quant-audit upgrades: min-lot breakeven, gross risk cap, commission, account modes
+# --------------------------------------------------------------------------------------------
+class TestSmallAccountMinLot:
+    def test_small_standard_account_breakeven_only_at_min_lot(self) -> None:
+        # $250 * 1% * 1.0x = $2.50 budget; EURUSD risk/lot $150 -> 0.0167 -> 0.01 lots.
+        # 50% of 0.01 = 0.005 < min lot -> BREAKEVEN_ONLY (move SL to BE at +1R).
+        fw = RiskFirewall(RiskConfig.for_account_mode(AccountMode.STANDARD))
+        t = approved_ticket(fw.evaluate(eur_short(meta_prob=0.80), flat_book(250.0), now_utc=NOW))
+        assert t["lots"] == 0.01
+        assert t["partial_close_lots"] == 0.0
+        assert t["partial_mode"] == "BREAKEVEN_ONLY"
+        assert t["partial_50_price"] == 1.08350  # +1R trigger level is still published
+        assert t["risk_amount"] == pytest.approx(1.5)
+        assert t["risk_pct"] == pytest.approx(0.6)
+
+    def test_small_standard_account_rejected_when_breakeven_disabled(self) -> None:
+        cfg = RiskConfig.for_account_mode(
+            AccountMode.STANDARD, allow_breakeven_only_at_min_lot=False
+        )
+        d = RiskFirewall(cfg).evaluate(eur_short(meta_prob=0.80), flat_book(250.0), now_utc=NOW)
+        assert_rejected(d, RejectCode.PARTIAL_SPLIT_IMPOSSIBLE)
+
+    def test_split_50_mode_when_partial_is_tradeable(self, fw: RiskFirewall) -> None:
+        t = approved_ticket(fw.evaluate(xau_long(), flat_book(), now_utc=NOW))
+        assert t["partial_mode"] == "SPLIT_50"
+        assert t["partial_close_lots"] == 0.33
+
+
+class TestAccountModes:
+    def test_presets(self) -> None:
+        std = RiskConfig.for_account_mode(AccountMode.STANDARD)
+        cent = RiskConfig.for_account_mode(AccountMode.CENT)
+        units = RiskConfig.for_account_mode(AccountMode.UNITS)
+        assert (std.lot_step, std.min_lot, std.max_lot) == (0.01, 0.01, 10.0)
+        assert (cent.lot_step, cent.min_lot, cent.max_lot) == (0.01, 0.01, 50.0)
+        assert (units.lot_step, units.min_lot, units.max_lot) == (1.0, 1.0, 1_000_000.0)
+        assert RiskConfig.for_account_mode(AccountMode.CENT, base_risk_pct=0.5).base_risk_pct == 0.5
+        with pytest.raises(ValueError):
+            RiskConfig.for_account_mode(AccountMode.STANDARD, base_risk_pct=2.0)
+
+    def test_small_cent_account_xauusd(self) -> None:
+        # $100 = 10,000 USC; budget 100 USC; risk/lot = 15.00 / 0.1 * 10 USC = 1,500 USC
+        # 100 / 1,500 = 0.0667 -> 0.06 cent-lots -> 90 USC risk = 0.90%; 50% = 0.03 -> SPLIT_50
+        fw = RiskFirewall(RiskConfig.for_account_mode(AccountMode.CENT))
+        t = approved_ticket(fw.evaluate(xau_long(), flat_book(10_000.0), now_utc=NOW))
+        assert t["lots"] == 0.06
+        assert t["risk_amount"] == pytest.approx(90.0)
+        assert t["risk_pct"] == pytest.approx(0.90)
+        assert t["partial_mode"] == "SPLIT_50"
+        assert t["partial_close_lots"] == 0.03
+        assert t["broker_hard_sl"] == 2335.50
+
+    def test_units_account_small_eurusd(self) -> None:
+        # $1,000 equity, size in units: pip value per unit = $0.0001.
+        # budget $10; risk/unit = 15 pips * 0.0001 = $0.0015 -> 6,666.67 -> 6,666 units
+        fw = RiskFirewall(RiskConfig.for_account_mode(AccountMode.UNITS))
+        sig = eur_short(meta_prob=0.80, pip_value_per_lot=0.0001)
+        t = approved_ticket(fw.evaluate(sig, flat_book(1_000.0), now_utc=NOW))
+        assert t["lots"] == 6666.0
+        assert t["partial_close_lots"] == 3333.0
+        assert t["partial_mode"] == "SPLIT_50"
+        assert t["risk_amount"] == pytest.approx(9.999)
+        assert t["risk_amount"] <= t["risk_budget"]
+
+    def test_standard_max_lot_10(self) -> None:
+        fw = RiskFirewall(RiskConfig.for_account_mode(AccountMode.STANDARD))
+        t = approved_ticket(fw.evaluate(xau_long(), flat_book(100_000_000.0), now_utc=NOW))
+        assert t["lots"] == 10.0
+
+
+class TestGrossOpenRisk:
+    # Gross 1.0 + 0.8 + 0.6 = 2.4%; net USD = -1.0 + 0.8 + 0.6 = +0.4%
+    HEDGED_BOOK = (
+        OpenPosition("EURUSD", 1, -1, 1.0),
+        OpenPosition("USDJPY", 1, 1, 0.8),
+        OpenPosition("USDCHF", 1, 1, 0.6),
+    )
+
+    def test_fourth_hedged_trade_blocked_by_gross_cap(self, fw: RiskFirewall) -> None:
+        # XAU long at conf 0.8x: 800 / 1,500 = 0.53 lots -> $795 = 0.795% (net USD -> -0.395%,
+        # well inside 1.5%), but gross 2.4% + 0.795% = 3.195% > 3.0% -> BLOCK
+        d = fw.evaluate(
+            xau_long(meta_prob=0.71), flat_book(open_positions=self.HEDGED_BOOK), now_utc=NOW
+        )
+        assert_rejected(d, RejectCode.GROSS_RISK_CAP)
+        assert "2.4000% -> 3.1950%" in d.reason
+
+    def test_blocked_even_when_net_usd_is_zero(self, fw: RiskFirewall) -> None:
+        book = (
+            OpenPosition("EURUSD", 1, -1, 1.0),
+            OpenPosition("USDJPY", 1, 1, 1.0),
+            OpenPosition("GBPUSD", 1, -1, 0.5),
+            OpenPosition("USDCHF", 1, 1, 0.5),
+        )  # gross 3.0%, net 0.0%
+        assert RiskFirewall.net_usd_exposure_pct(book) == Decimal("0")
+        d = fw.evaluate(xau_long(meta_prob=0.62), flat_book(open_positions=book), now_utc=NOW)
+        assert_rejected(d, RejectCode.GROSS_RISK_CAP)
+
+    def test_gross_fields_on_ticket(self, fw: RiskFirewall) -> None:
+        book = (OpenPosition("USDJPY", 1, 1, 1.0),)
+        t = approved_ticket(fw.evaluate(xau_long(), flat_book(open_positions=book), now_utc=NOW))
+        assert t["gross_open_risk_before_pct"] == pytest.approx(1.0)
+        assert t["gross_open_risk_after_pct"] == pytest.approx(1.99)
+
+    def test_gross_config_cannot_be_loosened(self) -> None:
+        with pytest.raises(ValueError):
+            RiskConfig(max_gross_open_risk_pct=3.5)
+        with pytest.raises(ValueError):
+            RiskConfig(max_gross_open_risk_pct=0.5)  # below base risk: nothing could trade
+        assert RiskConfig(max_gross_open_risk_pct=2.0).max_gross_open_risk_pct == 2.0
+
+
+class TestCommission:
+    def test_ecn_commission_reduces_lots(self, fw: RiskFirewall) -> None:
+        # Budget $800 (conf 0.8x). Without commission: 800 / 150 = 5.33 lots.
+        # With $7/lot round-turn: 800 / 157 = 5.0955 -> 5.09 lots.
+        no_comm = approved_ticket(fw.evaluate(eur_short(), flat_book(), now_utc=NOW))
+        t = approved_ticket(
+            fw.evaluate(eur_short(commission_per_lot=7.0), flat_book(), now_utc=NOW)
+        )
+        assert no_comm["lots"] == 5.33
+        assert no_comm["commission_amount"] == 0.0
+        assert t["lots"] == 5.09
+        assert t["sl_loss_amount"] == pytest.approx(763.5)  # 5.09 * 150
+        assert t["commission_amount"] == pytest.approx(35.63)  # 5.09 * 7
+        assert t["risk_amount"] == pytest.approx(799.13)
+        assert t["sl_loss_amount"] + t["commission_amount"] <= t["risk_budget"]
+        assert t["risk_pct"] <= 1.0
+
+    def test_commission_counts_toward_full_base_risk(self, fw: RiskFirewall) -> None:
+        # Full 1% budget $1,000; XAU risk/lot 1,500 + 7 = 1,507 -> 0.6636 -> 0.66 lots
+        t = approved_ticket(fw.evaluate(xau_long(commission_per_lot=7.0), flat_book(), now_utc=NOW))
+        assert t["lots"] == 0.66
+        assert t["risk_amount"] == pytest.approx(994.62)
+        assert t["risk_pct"] <= 1.0
+
+    @pytest.mark.parametrize("bad", [-1.0, math.nan, math.inf])
+    def test_invalid_commission_rejected(self, fw: RiskFirewall, bad: float) -> None:
+        d = fw.evaluate(eur_short(commission_per_lot=bad), flat_book(), now_utc=NOW)
+        assert_rejected(d, RejectCode.INVALID_INPUT)
