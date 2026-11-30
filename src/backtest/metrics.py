@@ -16,7 +16,7 @@ import pandas as pd
 
 from src.backtest.engine import BacktestResult
 
-__all__ = ["Metrics", "compute_metrics", "yearly_metrics"]
+__all__ = ["Metrics", "compute_metrics", "profit_factor", "yearly_metrics"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,14 +55,20 @@ def _sharpe(equity: pd.Series, capital: float | None, prior: float | None = None
     return float(rets.mean()) / std * math.sqrt(252.0)
 
 
+def profit_factor(pnl: np.ndarray) -> float:
+    """Gross profit / gross loss. ``inf`` only for profit with no loss; all-flat => ``0.0``."""
+    gross_profit = float(pnl[pnl > 0].sum())
+    gross_loss = float(-pnl[pnl < 0].sum())
+    if gross_loss > 0:
+        return gross_profit / gross_loss
+    return math.inf if gross_profit > 0 else 0.0
+
+
 def _trade_stats(pnl: np.ndarray, r: np.ndarray) -> tuple[int, float, float, float]:
     n = len(pnl)
     if n == 0:
         return 0, math.nan, math.nan, math.nan
-    wins = pnl[pnl > 0].sum()
-    losses = -pnl[pnl < 0].sum()
-    pf = float(wins / losses) if losses > 0 else math.inf
-    return n, float((pnl > 0).mean() * 100.0), pf, float(r.mean())
+    return n, float((pnl > 0).mean() * 100.0), profit_factor(pnl), float(r.mean())
 
 
 def _capital(result: BacktestResult) -> float | None:

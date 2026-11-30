@@ -9,12 +9,21 @@ Execution model (no look-ahead, conservative fills):
   partial, vertical barrier). The firewall sees marked-to-market equity, a rolling peak, the
   UTC-midnight ``daily_start_equity`` and the live ``consecutive_losses`` counter.
 * Longs fill at the Ask and exit on Bid prices; shorts fill at the Bid and exit on Ask prices.
-* Stops gapped through at the bar open fill at the (worse) open; take-profit / partial limits
-  fill at their limit price (never better).
+* Each bar of an open position is processed in a fixed order: (a) OPEN through the resting
+  stop -> close everything at the (worse) OPEN; (b) OPEN through the untaken +1R partial ->
+  partial at its limit price and stop -> breakeven; (c) OPEN through the hard TP -> remainder at
+  the TP limit; (d) vertical time barrier -> remainder at OPEN; (e) intrabar High/Low with the
+  worst case first (stop, then partial, then TP). Limits never fill better than their price.
 * Worst-case intrabar ordering: if one bar touches the stop AND the partial / take-profit, the
   stop is assumed to have hit first. When the +1R partial and the new breakeven stop are both
-  inside one bar, the remainder is assumed stopped at breakeven.
-* Round-turn commission is charged on the full size at entry.
+  inside one bar, the remainder is assumed stopped at breakeven. Max favourable excursion only
+  credits prices known to have traded before the exit.
+* Drawdown is re-evaluated at every bar close (marked-to-market) and every exit. The 8 % halt
+  latches: live accounts never trade again; paper-continuation restarts once flat.
+* ``daily_start_equity`` is the prior UTC day's closing mark, so overnight gaps count toward
+  the daily loss kill-switch.
+* Round-turn commission is charged on the full size at entry. Pip value and commission are
+  scaled consistently to the account's lot unit (``STANDARD``, ``CENT``, ``UNITS``).
 
 Exit engines:
 
@@ -70,6 +79,7 @@ __all__ = [
     "BacktestResult",
     "ExitMode",
     "Trade",
+    "account_scaling",
     "apply_spread_multiplier",
     "run_backtest",
 ]
@@ -93,8 +103,8 @@ class BacktestConfig:
     symbol: str
     exit_mode: ExitMode
     spread_multiplier: float = 1.0
-    initial_equity: float = 10_000.0
-    commission_per_lot: float = 7.0  # ECN round-turn, USD per 1.0 lot
+    initial_equity: float = 10_000.0  # account currency (USD; USC for CENT accounts)
+    commission_per_lot: float = 7.0  # ECN round-turn, USD per 1.0 *standard* lot
     meta_prob: float = 0.80  # Stage 2: fixed neutral value => 1.0x confidence scale, zero AI
     account_mode: AccountMode = AccountMode.STANDARD
     trail_activation_r: float = 1.5
@@ -222,27 +232,55 @@ class BacktestResult:
 # Data preparation
 # --------------------------------------------------------------------------------------------
 def apply_spread_multiplier(bars: pd.DataFrame, multiplier: float, decimals: int) -> pd.DataFrame:
-    """Widen every Bid/Ask pair symmetrically around its mid by ``multiplier`` (>= 1.0).
+    """Widen the quoted spread by ``multiplier`` (>= 1.0), strictly against the trader.
 
-    Bid is floored and Ask ceiled to the tick grid (never narrower than requested).
+    The extra half-spread comes from *synchronised* quotes only: ``open`` and ``close`` use their
+    own Ask-Bid; ``high``/``low`` (whose Bid and Ask extrema need not be simultaneous) use the
+    larger of the two. Bids move down (floored to the tick), Asks move up (ceiled), and each
+    side's OHLC ordering ``low <= open, close <= high`` is preserved.
     """
     out = bars.copy()
     if multiplier == 1.0:
         return out
     scale = 10.0**decimals
-    for p in _PRICE_COLS:
-        b = bars[f"bid_{p}"].to_numpy(dtype=float)
-        a = bars[f"ask_{p}"].to_numpy(dtype=float)
-        mid = (a + b) / 2.0
-        half = (a - b) / 2.0 * multiplier
-        out[f"bid_{p}"] = np.floor(np.round((mid - half) * scale, 6)) / scale
-        out[f"ask_{p}"] = np.ceil(np.round((mid + half) * scale, 6)) / scale
+
+    def extra(p: str) -> np.ndarray:
+        gap = bars[f"ask_{p}"].to_numpy(dtype=float) - bars[f"bid_{p}"].to_numpy(dtype=float)
+        return np.asarray((multiplier - 1.0) * np.maximum(gap, 0.0) / 2.0, dtype=float)
+
+    extra_open, extra_close = extra("open"), extra("close")
+    extra_hl = np.maximum(extra_open, extra_close)
+    for p, ext in (("open", extra_open), ("close", extra_close), ("high", extra_hl),
+                   ("low", extra_hl)):
+        bid = bars[f"bid_{p}"].to_numpy(dtype=float) - ext
+        ask = bars[f"ask_{p}"].to_numpy(dtype=float) + ext
+        out[f"bid_{p}"] = np.floor(np.round(bid * scale, 6)) / scale
+        out[f"ask_{p}"] = np.ceil(np.round(ask * scale, 6)) / scale
     for side in ("bid", "ask"):
-        cols = [f"{side}_{p}" for p in _PRICE_COLS]
-        out[f"{side}_high"] = out[cols].max(axis=1)
-        out[f"{side}_low"] = out[cols].min(axis=1)
+        o, c = out[f"{side}_open"].to_numpy(), out[f"{side}_close"].to_numpy()
+        out[f"{side}_high"] = np.maximum(out[f"{side}_high"].to_numpy(), np.maximum(o, c))
+        out[f"{side}_low"] = np.minimum(out[f"{side}_low"].to_numpy(), np.minimum(o, c))
     out["spread"] = (out["ask_close"] - out["bid_close"]).round(decimals)
     return out
+
+
+def account_scaling(mode: AccountMode, spec: InstrumentSpec) -> tuple[float, float]:
+    """``(pip_value_per_lot, commission_factor)`` in the account's own lot and currency units.
+
+    * ``STANDARD``: 1 lot = ``contract_size`` units, USD.
+    * ``CENT``: 1 cent-lot = ``contract_size / 100`` units, valued in USC (x100) - same numbers.
+    * ``UNITS``: 1 "lot" = 1 unit (1 oz XAUUSD, 1 FX base unit), USD.
+
+    ``commission_factor`` converts USD-per-standard-lot commission into account units per lot.
+    """
+    mode = AccountMode(mode)
+    if mode is AccountMode.STANDARD:
+        units, ccy = spec.contract_size, 1.0
+    elif mode is AccountMode.CENT:
+        units, ccy = spec.contract_size / 100.0, 100.0
+    else:
+        units, ccy = 1.0, 1.0
+    return spec.pip_size * units * ccy, units * ccy / spec.contract_size
 
 
 def _dec(x: float) -> Decimal:
@@ -262,11 +300,16 @@ class _Engine:
         self.spec: InstrumentSpec = INSTRUMENTS[cfg.symbol]
         self.tick = Decimal(1).scaleb(-self.spec.price_decimals)
         self.pip = _dec(self.spec.pip_size)
-        self.pip_value = _dec(self.spec.pip_value_per_lot)
-        self.commission = _dec(cfg.commission_per_lot)
+        pip_value, commission_factor = account_scaling(cfg.account_mode, self.spec)
+        self.pip_value_f = pip_value
+        self.commission_f = cfg.commission_per_lot * commission_factor
+        self.pip_value = _dec(pip_value)
         self.usd_beta = USD_BETA_MAP[cfg.symbol]
         self.firewall = RiskFirewall(RiskConfig.for_account_mode(cfg.account_mode))
         self.vertical_minutes = self.firewall.config.vertical_exit_minutes
+        self.halt_dd_pct = min(
+            Decimal(str(t)) for t, scale in self.firewall.config.drawdown_tiers if scale == 0
+        )
 
         stressed = apply_spread_multiplier(bars, cfg.spread_multiplier, self.spec.price_decimals)
         self.index = pd.DatetimeIndex(stressed.index)
@@ -288,13 +331,15 @@ class _Engine:
         self.offset = _ZERO  # P&L carried from earlier (pre-demotion) segments
         self.peak = float(cfg.initial_equity)
         self.daily_start = float(cfg.initial_equity)
+        self.last_close_equity = float(cfg.initial_equity)  # segment mark at the last bar close
         self.consecutive_losses = 0
         self.position: Trade | None = None
         self.trades: list[Trade] = []
         self.rejections: Counter[str] = Counter()
         self.candidates = 0
         self.demotions = 0
-        self.demoted = False
+        #: Latched on an 8 % breach. Live: permanent. Paper: cleared by the restart once flat.
+        self.halted = False
         self.demotion_times: list[pd.Timestamp] = []
 
     # ---- valuation ------------------------------------------------------------------------
@@ -335,6 +380,7 @@ class _Engine:
             self.consecutive_losses = 0
         self.trades.append(pos)
         self.position = None
+        self._mark(j, float(self.cash))
 
     def _stop_reason(self) -> str:
         pos = self.position
@@ -350,18 +396,57 @@ class _Engine:
             pos.sl = new_sl
             pos.sl_history.append((self.index[j], new_sl))
 
+    # ---- drawdown latch ---------------------------------------------------------------------
+    def _mark(self, j: int, equity: float) -> None:
+        """Update the high-water mark and latch the 8 % halt (bar closes, exits, entries)."""
+        self.peak = max(self.peak, equity)
+        if not self.halted:
+            eff_peak = _dec(max(self.peak, self.daily_start))
+            dd_pct = (eff_peak - _dec(equity)) / eff_peak * 100
+            if dd_pct >= self.halt_dd_pct:
+                self._breach(j)
+        if self.halted and self.cfg.paper_restart_on_demotion and self.position is None:
+            self._restart_paper()
+
+    def _breach(self, j: int) -> None:
+        self.halted = True
+        self.demotions += 1
+        self.demotion_times.append(self.index[j])
+
     # ---- per-bar position management -------------------------------------------------------
+    def _credit_mfe(self, price: Decimal) -> None:
+        pos = self.position
+        assert pos is not None
+        r = float(pos.direction * (price - pos.entry_price) / pos.sl_distance)
+        pos.max_favorable_r = max(pos.max_favorable_r, r)
+
+    def _take_partial(self, j: int) -> None:
+        """+1R: book the partial at its limit (``SPLIT_50``) and lock the stop at breakeven."""
+        pos = self.position
+        assert pos is not None
+        if pos.partial_mode == PARTIAL_MODE_SPLIT_50 and pos.partial_lots > 0:
+            self._close_lots(pos.partial_lots, pos.partial_price)
+        pos.partial_done = True
+        pos.phase = 2
+        self._set_sl(j, pos.entry_price + pos.direction * pos.spread_at_entry)
+
     def _manage_open(self, j: int) -> None:
-        """Events at bar ``j``'s open: gapped stop, time barrier, gapped take-profit."""
+        """Bar ``j``'s OPEN, strictly in order: stop, partial, take-profit, time barrier."""
         pos = self.position
         if pos is None or self.index[j] <= pos.entry_time:
             return
         d = pos.direction
         px = _dec(self._exit_px(j, "open"))
-        if d * (px - pos.sl) <= 0:
+        self._credit_mfe(px)
+        if d * (px - pos.sl) <= 0:  # (a) gapped through the resting stop: fill at the open
             self._finish(j, px, self._stop_reason())
             return
-        if self.index[j] >= pos.deadline:
+        if pos.phase == 1 and d * (px - pos.partial_price) >= 0:  # (b) gapped through +1R
+            self._take_partial(j)
+        if d * (px - pos.tp) >= 0:  # (c) gapped through the hard TP: limit fill at the TP
+            self._finish(j, pos.tp, "TP")
+            return
+        if self.index[j] >= pos.deadline:  # (d) vertical barrier
             if (
                 self.cfg.exit_mode is ExitMode.TRAILING_3PHASE
                 and pos.phase >= 2
@@ -373,35 +458,29 @@ class _Engine:
                 )
             if self.index[j] >= pos.deadline:
                 self._finish(j, px, "TIME")
-                return
-        if d * (px - pos.tp) >= 0:
-            self._finish(j, pos.tp, "TP")
 
     def _manage_intrabar(self, j: int) -> None:
+        """(e) Intrabar High/Low, worst case first: stop -> partial -> take-profit."""
         pos = self.position
         if pos is None:
             return
         d = pos.direction
         worst = _dec(self._exit_px(j, "low" if d == 1 else "high"))
         best = _dec(self._exit_px(j, "high" if d == 1 else "low"))
-        pos.max_favorable_r = max(
-            pos.max_favorable_r, float(d * (best - pos.entry_price) / pos.sl_distance)
-        )
-        if d * (worst - pos.sl) <= 0:  # worst case: the stop is hit first
+        if d * (worst - pos.sl) <= 0:  # stop first: this bar's favourable extreme is unknown
             self._finish(j, pos.sl, self._stop_reason())
             return
         if pos.phase == 1 and d * (best - pos.partial_price) >= 0:
-            if pos.partial_mode == PARTIAL_MODE_SPLIT_50 and pos.partial_lots > 0:
-                self._close_lots(pos.partial_lots, pos.partial_price)
-            pos.partial_done = True
-            pos.phase = 2
-            be = pos.entry_price + d * pos.spread_at_entry
-            self._set_sl(j, be)
+            self._take_partial(j)
             if d * (worst - pos.sl) <= 0:  # both inside this bar: assume the worse order
+                self._credit_mfe(pos.partial_price)
                 self._finish(j, pos.sl, "BE_STOP")
                 return
         if d * (best - pos.tp) >= 0:
+            self._credit_mfe(pos.tp)
             self._finish(j, pos.tp, "TP")
+            return
+        self._credit_mfe(best)
 
     def _manage_close(self, j: int) -> None:
         """Bar-close bookkeeping for the trailing engine (effective from bar ``j+1``)."""
@@ -430,7 +509,8 @@ class _Engine:
         d = int(self.signal[i])
         now = self.index[j]
         equity = self._equity(j, "open")
-        self.peak = max(self.peak, equity)
+        self._mark(j, equity)
+        equity = self._equity(j, "open")  # a paper restart may have just re-based the book
         positions: tuple[OpenPosition, ...] = ()
         if self.position is not None:
             positions = (
@@ -455,26 +535,25 @@ class _Engine:
                 bid=float(self.bo[j]),
                 ask=float(self.ao[j]),
                 atr_14=float(self.atr[i]),
-                pip_value_per_lot=self.spec.pip_value_per_lot,
+                pip_value_per_lot=self.pip_value_f,
                 meta_prob=self.cfg.meta_prob,
                 usd_beta=self.usd_beta,
                 is_news_blackout=False,  # rollover handled by session rules; no news feed yet
                 price_decimals=self.spec.price_decimals,
                 pip_size=self.spec.pip_size,
-                commission_per_lot=self.cfg.commission_per_lot,
+                commission_per_lot=self.commission_f,
             )
         except ValueError:
             self.rejections[RejectCode.INVALID_INPUT.value] += 1
             return
         decision = self.firewall.evaluate(signal, portfolio, now_utc=now.to_pydatetime())
-        if decision.demote_to_paper and not self.demoted:
-            self.demoted = True
-            self.demotions += 1
-            self.demotion_times.append(now)
-        if decision.demote_to_paper and self.cfg.paper_restart_on_demotion and (
-            self.position is None
-        ):
-            self._restart_paper()
+        if decision.demote_to_paper and not self.halted:
+            self._breach(j)
+            self._mark(j, equity)  # paper: restart now if flat
+        if self.halted:  # latched halt overrides any later approval
+            code = "HALT_LATCHED" if decision.approved else decision.code.value
+            self.rejections[code] += 1
+            return
         if not decision.approved or decision.ticket is None:
             self.rejections[decision.code.value] += 1
             return
@@ -526,9 +605,9 @@ class _Engine:
         initial = _dec(self.cfg.initial_equity)
         self.offset += self.cash - initial
         self.cash = initial
-        self.peak = self.daily_start = float(initial)
+        self.peak = self.daily_start = self.last_close_equity = float(initial)
         self.consecutive_losses = 0
-        self.demoted = False
+        self.halted = False
 
     # ---- main loop --------------------------------------------------------------------------
     def run(self) -> BacktestResult:
@@ -537,9 +616,10 @@ class _Engine:
         day = -1
         days = (self.ts_ns // (86_400 * 10**9)).astype(np.int64)
         for j in range(n):
-            if days[j] != day:  # UTC midnight reset (first bar of the new day, at its open)
+            if days[j] != day:  # UTC day change (even if the midnight bar itself is missing)
                 day = int(days[j])
-                self.daily_start = self._equity(j, "open")
+                # Prior day's closing mark: an overnight gap counts toward today's daily loss.
+                self.daily_start = self.last_close_equity
                 # A triggered 3-loss pause is served until the next UTC day; a streak that has
                 # not yet reached the limit carries over (losses spanning days still count).
                 if (
@@ -556,9 +636,9 @@ class _Engine:
                 self.rejections["NO_CONTIGUOUS_NEXT_BAR"] += 1
             self._manage_intrabar(j)
             self._manage_close(j)
-            segment_equity = self._equity(j, "close")
-            self.peak = max(self.peak, segment_equity)
-            equity_curve[j] = float(self.offset) + segment_equity
+            self._mark(j, self._equity(j, "close"))
+            self.last_close_equity = self._equity(j, "close")
+            equity_curve[j] = float(self.offset) + self.last_close_equity
         if self.position is not None:
             self._finish(n - 1, _dec(self._exit_px(n - 1, "close")), "END_OF_DATA")
             equity_curve[-1] = float(self.offset + self.cash)

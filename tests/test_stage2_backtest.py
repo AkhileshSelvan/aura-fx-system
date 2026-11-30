@@ -18,8 +18,9 @@ from src.backtest.engine import (
     apply_spread_multiplier,
     run_backtest,
 )
-from src.backtest.metrics import compute_metrics, yearly_metrics
+from src.backtest.metrics import compute_metrics, profit_factor, yearly_metrics
 from src.data.dukascopy_loader import INSTRUMENTS, merge_bid_ask, month_chunks, validate_bars
+from src.risk.firewall import AccountMode
 from src.strategy.base import BAR_DELTA, CausalStrategy, align_htf, iter_candidates
 from src.strategy.eurusd_mean_reversion import EurusdMeanReversion
 from src.strategy.gold_liquidity_sweep import GoldLiquiditySweep
@@ -388,8 +389,10 @@ def test_drawdown_halt_is_terminal_live_and_restarts_only_in_paper_diagnostic() 
     cfg = BacktestConfig(symbol="XAUUSD", exit_mode=ExitMode.FIXED_TRIPLE_BARRIER,
                          paper_restart_on_demotion=True)
     paper = run_backtest(bars, ScriptedStrategy("XAUUSD", signals), cfg)
-    assert paper.demotions == 1 and paper.rejections["DRAWDOWN_HALT"] == 1
-    assert len(paper.trades) == 2
+    # The breach latches at the exit and, being flat, the paper book restarts immediately.
+    assert paper.demotions == 1 and paper.demotion_times == [bars.index[12]]
+    assert paper.rejections["DRAWDOWN_HALT"] == 0
+    assert len(paper.trades) == 2 and paper.trades[1].lots == Decimal("0.16")
     stitched = cfg.initial_equity + sum(float(t.realized) for t in paper.trades)
     assert float(paper.equity.iloc[-1]) == pytest.approx(stitched)
     m = compute_metrics(paper)
@@ -459,3 +462,146 @@ def test_month_chunks_are_half_open_and_cover_the_range() -> None:
     assert chunks[0][0] == datetime(2021, 12, 1, tzinfo=UTC)
     assert chunks[-1][1] == datetime(2026, 11, 30, tzinfo=UTC)
     assert all(a[1] == b[0] for a, b in itertools.pairwise(chunks))
+
+
+# --------------------------------------------------------------------------------------------
+# 7. Adversarial-audit regressions
+# --------------------------------------------------------------------------------------------
+def test_audit1_gap_open_through_partial_and_tp_books_partial_then_tp() -> None:
+    rows = [*_flat(12), (2013.0, 2014.0, 2012.5, 2013.0), *_flat(3, 2013.0)]
+    t = _run(_bars_from_bid(rows), {10: 1}).trades[0]
+    assert t.partial_done and t.exit_reason == "TP"
+    assert t.exit_price == Decimal("2012.3")  # conservative limit fill, not the 2013 open
+    # 0.08 @ +1R (+48) + 0.08 @ +2R (+96) - 1.12 commission; never 100 % at TP.
+    assert t.realized == Decimal("142.88")
+
+
+def test_audit1_gap_open_through_partial_then_fall_hits_breakeven_not_initial_sl() -> None:
+    rows = [*_flat(12), (2007.0, 2007.0, 1990.0, 1992.0), *_flat(3, 1992.0)]
+    t = _run(_bars_from_bid(rows), {10: 1}).trades[0]
+    assert t.partial_done and t.exit_reason == "BE_STOP"
+    assert t.exit_price == Decimal("2000.6")
+    assert t.realized == Decimal("49.28")  # partial kept: 48 + 2.4 - 1.12
+
+
+def test_audit1_crossed_tp_at_open_beats_vertical_deadline() -> None:
+    rows = [*_flat(12), *_flat(15, 2003.0), (2020.0, 2021.0, 2019.0, 2020.0), *_flat(3, 2020.0)]
+    bars = _bars_from_bid(rows)
+    t = _run(bars, {10: 1}).trades[0]
+    assert bars.index[27] == t.deadline  # this bar opens exactly at the 240-min barrier
+    assert t.exit_time == bars.index[27]
+    assert t.partial_done and t.exit_reason == "TP" and t.exit_price == Decimal("2012.3")
+
+
+def _latch_scenario() -> tuple[pd.DataFrame, dict[int, int]]:
+    mon = _bars_from_bid(
+        [*_flat(12), (1951.0, 1951.0, 1951.0, 1951.0), *_flat(3, 1951.0)],
+        start=pd.Timestamp("2024-01-08 10:00", tz="UTC"),
+    )  # gap loss to -7.90 %: below the 8 % halt
+    tue = _bars_from_bid(
+        [
+            *_flat(3),
+            (2000.0, 2000.0, 1996.0, 1996.0),  # 3: MTM close -> drawdown 8.03 % (latch)
+            (1996.0, 2003.0, 1996.0, 2003.0),  # 4: recovering
+            (2003.0, 2013.0, 2003.0, 2012.0),  # 5: partial + TP -> equity back to -7.6 %
+            *_flat(6, 2012.0),
+        ],
+        start=pd.Timestamp("2024-01-09 10:00", tz="UTC"),
+    )
+    n = len(mon)
+    return pd.concat([mon, tue]), {10: 1, n + 1: 1, n + 8: 1}
+
+
+def test_audit2_drawdown_latch_is_permanent_even_after_recovery() -> None:
+    bars, signals = _latch_scenario()
+    res = _run(bars, signals)
+    assert len(res.trades) == 2
+    assert res.trades[0].realized == Decimal("-789.92")
+    second = res.trades[1]
+    assert second.lots == Decimal("0.03") and second.exit_reason == "TP"
+    final = float(res.equity.iloc[-1])
+    assert (10_000.0 - final) / 10_000.0 * 100 < 8.0  # recovered above -8 % ...
+    assert res.demotions == 1 and res.demotion_times == [bars.index[16 + 3]]
+    assert res.rejections["HALT_LATCHED"] == 1  # ... yet the firewall approval is refused
+
+
+def test_audit2_paper_reset_is_pending_until_the_open_position_closes() -> None:
+    bars, signals = _latch_scenario()
+    cfg = BacktestConfig(symbol="XAUUSD", exit_mode=ExitMode.FIXED_TRIPLE_BARRIER,
+                         paper_restart_on_demotion=True)
+    res = run_backtest(bars, ScriptedStrategy("XAUUSD", signals), cfg)
+    assert res.demotions == 1 and len(res.trades) == 3
+    assert res.trades[2].lots == Decimal("0.16")  # full size on the re-based $10k paper book
+    assert res.trades[2].risk_pct == pytest.approx(0.9712, abs=1e-4)
+
+
+def test_audit3_spread_stress_uses_synchronised_quotes_and_widens_outward() -> None:
+    idx = pd.date_range(T0, periods=2, freq="15min", name="timestamp")
+    raw = pd.DataFrame(
+        {
+            "bid_open": [2000.0, 2001.0], "bid_high": [2010.0, 2001.2],
+            "bid_low": [1999.0, 2000.9], "bid_close": [2001.0, 2001.0],
+            # High/Low extrema are asynchronous: Ask-Bid there is only 0.1.
+            "ask_open": [2000.3, 2001.3], "ask_high": [2010.1, 2001.3],
+            "ask_low": [1999.1, 2001.0], "ask_close": [2001.5, 2001.3],
+            "volume": [1.0, 1.0], "spread": [0.5, 0.3],
+        },
+        index=idx,
+    )
+    out = apply_spread_multiplier(raw, 1.5, 3)
+    # open: +0.075 each side; close: +0.125 each side; high/low: max(0.075, 0.125) = 0.125.
+    assert out.loc[idx[0], "bid_open"] == 1999.925 and out.loc[idx[0], "ask_open"] == 2000.375
+    assert out.loc[idx[0], "bid_close"] == 2000.875 and out.loc[idx[0], "ask_close"] == 2001.625
+    assert out.loc[idx[0], "bid_high"] == 2009.875 and out.loc[idx[0], "ask_high"] == 2010.225
+    assert out.loc[idx[0], "bid_low"] == 1998.875 and out.loc[idx[0], "ask_low"] == 1999.225
+    for p in ("open", "high", "low", "close"):
+        assert (out[f"bid_{p}"] <= raw[f"bid_{p}"]).all()
+        assert (out[f"ask_{p}"] >= raw[f"ask_{p}"]).all()
+    for side in ("bid", "ask"):
+        assert (out[f"{side}_low"] <= out[[f"{side}_open", f"{side}_close"]].min(axis=1)).all()
+        assert (out[f"{side}_high"] >= out[[f"{side}_open", f"{side}_close"]].max(axis=1)).all()
+
+
+def test_audit4_units_and_cent_account_scaling_is_consistent() -> None:
+    rows = [*_flat(12), (2000.0, 2000.0, 1990.0, 1990.0), *_flat(3, 1990.0)]
+    bars = _bars_from_bid(rows)
+    units_cfg = BacktestConfig(symbol="XAUUSD", exit_mode=ExitMode.FIXED_TRIPLE_BARRIER,
+                               account_mode=AccountMode.UNITS)
+    t = run_backtest(bars, ScriptedStrategy("XAUUSD", {10: 1}), units_cfg).trades[0]
+    # $100 budget / (6.0 USD/oz SL loss + 7/100 commission per oz) = 16.47 -> 16 oz.
+    assert t.lots == Decimal("16")
+    assert t.risk_amount == Decimal("97.12")
+    assert t.realized == Decimal("-97.12") and t.r_multiple == -1.0
+
+    cent_cfg = BacktestConfig(symbol="XAUUSD", exit_mode=ExitMode.FIXED_TRIPLE_BARRIER,
+                              account_mode=AccountMode.CENT, initial_equity=1_000_000.0)
+    c = run_backtest(bars, ScriptedStrategy("XAUUSD", {10: 1}), cent_cfg).trades[0]
+    assert c.lots == Decimal("16.47")  # 1 cent-lot = 1 oz, valued in USC
+    assert c.realized == -c.risk_amount and c.r_multiple == -1.0
+
+
+def test_audit5_overnight_gap_counts_toward_daily_loss_with_missing_midnight_bar() -> None:
+    mon = _bars_from_bid(_flat(16), start=pd.Timestamp("2024-01-08 20:00", tz="UTC"))
+    tue = _bars_from_bid(  # 00:00 bar missing; opens with a gap through the stop
+        [(1983.0, 1983.0, 1983.0, 1983.0), *_flat(10, 1983.0)],
+        start=pd.Timestamp("2024-01-09 00:15", tz="UTC"),
+    )
+    bars = pd.concat([mon, tue])
+    res = _run(bars, {8: 1, 18: 1})
+    assert len(res.trades) == 1
+    assert res.trades[0].realized == Decimal("-277.92")  # -2.78 % realised at Tuesday's open
+    assert res.rejections["DAILY_LOSS_LIMIT"] == 1
+
+
+def test_audit6_mfe_ignores_favourable_extreme_on_the_stop_out_bar() -> None:
+    rows = [*_flat(12), (2000.0, 2030.0, 1980.0, 2000.0), *_flat(3)]
+    t = _run(_bars_from_bid(rows), {10: 1}).trades[0]
+    assert t.exit_reason == "SL"
+    assert t.max_favorable_r == 0.0  # the 2030 high is never credited (stop hit first)
+
+
+def test_audit7_profit_factor_all_flat_is_zero() -> None:
+    assert profit_factor(np.array([0.0])) == 0.0
+    assert profit_factor(np.array([0.0, 0.0])) == 0.0
+    assert profit_factor(np.array([5.0, 0.0])) == float("inf")
+    assert profit_factor(np.array([5.0, -2.0])) == 2.5
