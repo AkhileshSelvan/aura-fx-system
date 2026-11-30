@@ -18,6 +18,21 @@ It is pure and deterministic: identical inputs ⇒ identical `RiskDecision`, and
 **fails closed** (any invalid/corrupted input or internal error ⇒ rejection, never an exception
 that could be swallowed into an approval).
 
+### Payoff-Equivalent Firewall Bridge (Stage 3)
+- `RiskFirewall` is untouched and keeps enforcing `meta_prob >= 0.62` (and the `0.6×..1.0×`
+  confidence scaling) exactly as written; the floor was designed around a 1:1 payoff.
+- For asymmetric R:R strategies (e.g. `FULL_FIXED` with a 2.5R TP), a raw win probability is
+  not comparable to that floor. Stage 3 therefore passes the **1:1 payoff-equivalent
+  probability**
+  `meta_prob_eq = (1 + clip(pred_er, -1, 1)) / 2`, where
+  `pred_er = p_win × avg_win_r − (1 − p_win) × avg_loss_r` and `p_win`, `avg_win_r`,
+  `avg_loss_r` are calibrated / estimated **inside the purged training fold only**.
+- Consequences: a 1:1 payoff reduces exactly to `meta_prob_eq = p_win`; clearing the 0.62 floor
+  requires `pred_er >= +0.24R`, and `meta_prob_eq = 0.80` (1.0× size) requires `+0.60R`.
+- The raw calibrated `p_win` is logged separately (with the uncalibrated model score) and is
+  what ROC-AUC / Brier auditing uses; `meta_prob_eq` is only the firewall input. A missing or
+  non-finite prediction fails closed to `meta_prob = 0.0` (rejected).
+
 ## NON-NEGOTIABLE INVARIANTS
 
 These are hard-coded as `HARD_*` constants in `src/risk/firewall.py`. `RiskConfig` may only be
@@ -92,7 +107,12 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 - **Mandatory broker-side hard SL and hard TP** attached to the order itself (never "mental" or
   client-side-only stops).
 - **Triple-Barrier exit:** upper (TP) + lower (SL) + **vertical time barrier**, default
-  **240 minutes** from entry (`vertical_exit_utc`).
+  **240 minutes** from entry (`vertical_exit_utc`; Stage 2.1+/Stage 3 H1 research uses 24 h).
+  The vertical exit closes at the **first executable bar at or after the deadline** (at that
+  bar's open, on the exit side of the quote). Across weekends, holidays or data gaps this can
+  extend the wall-clock hold time well beyond the nominal barrier (e.g. a Friday entry with a
+  24 h deadline exits at the Sunday/Monday reopen); purge horizons must use the realised
+  `exit_time`, never `entry_time + barrier`.
 - **1:1 partial booking (`partial_mode = "SPLIT_50"`):** at `+1R` (`partial_50_price`) close
   `partial_close_lots = floor(lots × 0.5)` to `lot_step`; the remainder (≥ the partial) runs to
   TP / SL / time barrier.
@@ -123,6 +143,9 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
   full-sample normalisation/fitting, no look-ahead in labels beyond the declared barrier horizon.
 - Scalers, encoders, feature selectors, and hyper-parameters are fit **inside** each training
   fold only.
+- **Probability calibration is forward-only inside the training fold:** each inner validation
+  block is scored only by a model trained on strictly *earlier* rows with
+  `exit_time < block_start − embargo` — never on later blocks (no bidirectional inner CV).
 
 ## Engineering rules
 - Python ≥ 3.12, strict type hints (`mypy --strict` clean), no `Any` leaking into risk math.

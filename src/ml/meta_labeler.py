@@ -14,8 +14,10 @@ Pipeline (every fitted object lives strictly inside one training fold):
    ``exit_time >= test_start - 24h`` (full exit purge + 24 h embargo).
    :func:`purged_kfold` - 5 contiguous time blocks over 2022-2024 with purging and a 24 h
    embargo on both boundaries (diagnostic out-of-fold view only).
-3. :func:`fit_predict_fold` - inside the purged train fold only: fit the model, build inner
-   purged block-CV out-of-fold scores, fit a Platt (sigmoid) calibrator on them, and compute
+3. :func:`fit_predict_fold` - inside the purged train fold only: fit the model, score inner
+   validation blocks forward-only (:func:`forward_inner_splits`: each block by a model trained
+   on strictly earlier rows with ``exit_time < block_start - 24h``), fit a monotone Platt
+   (sigmoid) calibrator on those scores, and compute
    ``avg_win_r`` / ``avg_loss_r``. The test fold contributes nothing but its feature rows.
 4. Mapping to the firewall: ``pred_er = p_win * avg_win_r - (1 - p_win) * avg_loss_r`` and
    ``meta_prob_eq = (1 + clip(pred_er, -1, 1)) / 2`` - the 1:1-payoff-equivalent confidence. The
@@ -55,6 +57,7 @@ __all__ = [
     "calibration_report",
     "expected_r",
     "fit_predict_fold",
+    "forward_inner_splits",
     "label_candidates",
     "make_model",
     "meta_prob_eq",
@@ -253,6 +256,41 @@ def purged_block_splits(
     return out
 
 
+def forward_inner_splits(
+    entry: pd.DatetimeIndex,
+    exit_: pd.DatetimeIndex,
+    *,
+    n_blocks: int,
+    embargo: pd.Timedelta = EMBARGO,
+) -> list[tuple[pd.Timestamp, npt.NDArray[np.bool_], npt.NDArray[np.bool_]]]:
+    """Strictly causal inner calibration splits (forward-only, never trains on the future).
+
+    The rows are cut into ``n_blocks`` contiguous entry-time blocks. Blocks ``1 .. n-1`` are
+    validation blocks ``[v, w)``; each one's training rows are exactly those with
+    ``exit_time < v - embargo`` (hence also ``entry_time < v - embargo``). Block 0 is never
+    scored. Returns ``(val_start, train_mask, val_mask)`` per validation block.
+    """
+    if n_blocks < 2:
+        raise ValueError("n_blocks must be >= 2")
+    e = pd.DatetimeIndex(entry).as_unit("ns").asi8
+    x = pd.DatetimeIndex(exit_).as_unit("ns").asi8
+    if len(e) == 0:
+        return []
+    edges = pd.date_range(
+        pd.Timestamp(int(e.min()), tz="UTC"), pd.Timestamp(int(e.max()), tz="UTC"),
+        periods=n_blocks + 1,
+    )
+    gap = int(embargo.value)
+    out = []
+    for k in range(1, n_blocks):
+        v, w = pd.Timestamp(edges[k]), pd.Timestamp(edges[k + 1])
+        upper = (e <= w.value) if k == n_blocks - 1 else (e < w.value)
+        val = (e >= v.value) & upper
+        train = (x < v.value - gap) & (e < v.value - gap)
+        out.append((v, train, val))
+    return out
+
+
 def purged_kfold(
     cands: pd.DataFrame,
     *,
@@ -440,20 +478,17 @@ def fit_predict_fold(
     r_tr = train["net_r"].to_numpy(dtype=np.float64)
     x_te = test[cols].to_numpy(dtype=np.float64)
 
-    # Inner purged block-CV inside the training fold -> out-of-fold raw scores -> Platt.
+    # Forward-only inner calibration: each inner validation block is scored by a model fit
+    # on strictly earlier, exit-purged rows of the outer training fold -> Platt.
     oof = np.full(len(train), np.nan)
     if len(train) >= 2 * INNER_SPLITS:
-        entry = pd.DatetimeIndex(train["entry_time"])
-        inner = purged_block_splits(
-            entry,
+        inner = forward_inner_splits(
+            pd.DatetimeIndex(train["entry_time"]),
             pd.DatetimeIndex(train["exit_time"]),
-            np.ones(len(train), dtype=bool),
-            n_splits=INNER_SPLITS,
-            start=pd.Timestamp(entry.min()),
-            end=pd.Timestamp(entry.max()),
+            n_blocks=INNER_SPLITS,
             embargo=embargo,
         )
-        for _, _, tr_mask, te_mask in inner:
+        for _, tr_mask, te_mask in inner:
             if tr_mask.sum() == 0 or te_mask.sum() == 0:
                 continue
             m, base = _fit_raw(kind, x_tr[tr_mask], y_tr[tr_mask])

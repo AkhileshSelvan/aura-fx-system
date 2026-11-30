@@ -17,7 +17,9 @@ Execution model (no look-ahead, conservative fills):
 * Worst-case intrabar ordering: if one bar touches the stop AND the partial / take-profit, the
   stop is assumed to have hit first. When the +1R partial and the new breakeven stop are both
   inside one bar, the remainder is assumed stopped at breakeven. Max favourable excursion only
-  credits prices known to have traded before the exit.
+  credits prices known to have traded before the exit. Max adverse excursion (``mae_r``, R <= 0,
+  commission excluded) records the open-trade trough known to precede the exit: each bar's
+  adverse extreme, or the stop price itself on the bar the stop fills.
 * Drawdown is re-evaluated at every bar close (marked-to-market) and every exit. The 8 % halt
   latches: live accounts never trade again; paper-continuation restarts once flat.
 * ``daily_start_equity`` is the prior UTC day's closing mark, so overnight gaps count toward
@@ -215,6 +217,8 @@ class Trade:
     exit_price: Decimal | None = None
     exit_reason: str = ""
     max_favorable_r: float = 0.0
+    #: Worst adverse price excursion (in R, <= 0, commission excluded) traded before the exit.
+    max_adverse_r: float = 0.0
     sl_history: list[tuple[pd.Timestamp, Decimal]] = field(default_factory=list)
 
     @property
@@ -245,6 +249,7 @@ class Trade:
             "risk_pct": self.risk_pct,
             "r_multiple": self.r_multiple,
             "max_favorable_r": self.max_favorable_r,
+            "mae_r": self.max_adverse_r,
             "sl_distance": float(self.sl_distance),
             "spread_at_entry": float(self.spread_at_entry),
             "spread_to_sl_ratio": self.spread_to_sl_ratio,
@@ -480,6 +485,13 @@ class _Engine:
         r = float(pos.direction * (price - pos.entry_price) / pos.sl_distance)
         pos.max_favorable_r = max(pos.max_favorable_r, r)
 
+    def _debit_mae(self, price: Decimal) -> None:
+        """Record an adverse excursion (open-trade trough) known to precede the exit."""
+        pos = self.position
+        assert pos is not None
+        r = float(pos.direction * (price - pos.entry_price) / pos.sl_distance)
+        pos.max_adverse_r = min(pos.max_adverse_r, r)
+
     def _take_partial(self, j: int) -> None:
         """+1R: book the partial at its limit (``SPLIT_50`` modes only); stop -> breakeven."""
         pos = self.position
@@ -502,6 +514,7 @@ class _Engine:
         d = pos.direction
         px = _dec(self._exit_px(j, "open"))
         self._credit_mfe(px)
+        self._debit_mae(px)
         if d * (px - pos.sl) <= 0:  # (a) gapped through the resting stop: fill at the open
             self._finish(j, px, self._stop_reason())
             return
@@ -530,8 +543,10 @@ class _Engine:
         worst = _dec(self._exit_px(j, "low" if d == 1 else "high"))
         best = _dec(self._exit_px(j, "high" if d == 1 else "low"))
         if d * (worst - pos.sl) <= 0:  # stop first: this bar's favourable extreme is unknown
+            self._debit_mae(pos.sl)  # prices beyond the stop trade after the exit
             self._finish(j, pos.sl, self._stop_reason())
             return
+        self._debit_mae(worst)  # intrabar order unknown: count the bar's adverse extreme
         if (
             self.cfg.exit_mode.locks_breakeven
             and pos.phase == 1

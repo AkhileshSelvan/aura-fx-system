@@ -81,7 +81,7 @@ def _f(x: float, fmt: str) -> str:
 
 def _mc_row(label: str, mc: MonteCarloResult) -> str:
     return (
-        f"{label:<34} {mc.n_trades:>6} {mc.p_profitable:>7.1f} {mc.p_halt:>7.1f} "
+        f"{label:<44} {mc.n_trades:>6} {mc.p_profitable:>7.1f} {mc.p_halt:>7.1f} "
         f"{mc.median_return_pct:>+9.2f} {mc.p05_return_pct:>+9.2f} "
         f"{mc.median_max_dd_pct:>8.2f} {mc.p95_max_dd_pct:>8.2f}"
     )
@@ -235,11 +235,12 @@ def main() -> int:
                     f"{row.sum_r:>+7.1f} {_f(row.profit_factor_r, '.2f'):>6}"
                 )
 
-    print("\n=== 5,000-Run Block-Bootstrap Monte Carlo (block = 3 trades, seed 42, $10,000, 1% "
-          "base risk x confidence scale x 3/5/8% DD tiers, 8% = halt) ===")
+    print("\n=== 5,000-Run MAE-Aware Block-Bootstrap Monte Carlo (block = 3 trades, seed 42, "
+          "$10,000, 1% base risk x confidence scale x 3/5/8% DD tiers, 8% = halt) ===")
     print("Input: OOS 2023-2024 firewall-gated PAPER-CONTINUATION trade sequence (net R incl. "
-          "commission); best model per pair = higher pooled OOS ROC-AUC.")
-    head = (f"{'Pair / variant / spread':<34} {'Trades':>6} {'P(Prof)':>7} {'P(Halt)':>7} "
+          "commission + observed mae_r open-trade trough); best model per pair = higher pooled "
+          "OOS ROC-AUC. Stress: Base 0.0R and Degraded -0.15R per trade.")
+    head = (f"{'Pair / variant / spread / stress':<44} {'Trades':>6} {'P(Prof)':>7} {'P(Halt)':>7} "
             f"{'MedRet%':>9} {'P05Ret%':>9} {'MedDD%':>8} {'P95DD%':>8}")
     print(head)
     print("-" * len(head))
@@ -251,7 +252,7 @@ def main() -> int:
                 res, frame = paper[(pair, name, mult)]
                 tf = res.trade_frame()
                 if tf.empty:
-                    print(f"{pair + ' / ' + name + f' / {mult:g}x':<34} {0:>6}   (no trades)")
+                    print(f"{pair + ' / ' + name + f' / {mult:g}x':<44} {0:>6}   (no trades)")
                     continue
                 r = tf["r_multiple"].to_numpy(dtype=float)
                 if "meta_prob" in frame.columns:
@@ -259,8 +260,11 @@ def main() -> int:
                     scale = np.array([float(fw.confidence_scale(float(m))) for m in meta])
                 else:
                     scale = np.ones(len(r))
-                mc = run_monte_carlo(r, risk_scale=scale, n_sims=5000, block_size=3, seed=42)
-                print(_mc_row(f"{pair} / {name} / {mult:g}x", mc))
+                mae = tf["mae_r"].to_numpy(dtype=float)
+                for label, shift in (("Base 0.0R", 0.0), ("Degraded -0.15R", -0.15)):
+                    mc = run_monte_carlo(r, mae_r=mae, risk_scale=scale, stress_shift_r=shift,
+                                         n_sims=5000, block_size=3, seed=42)
+                    print(_mc_row(f"{pair} / {name} / {mult:g}x / {label}", mc))
 
     print("\n=== Top-5 LGBM_REG feature importances (mean gain share over the 8 WF folds) ===")
     for pair, _ in PAIRS:

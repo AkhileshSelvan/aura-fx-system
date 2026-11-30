@@ -29,6 +29,7 @@ from src.ml.meta_labeler import (
     attach_features,
     expected_r,
     fit_predict_fold,
+    forward_inner_splits,
     label_candidates,
     meta_prob_eq,
     payoff_stats,
@@ -302,6 +303,74 @@ def test_fold_stats_and_predictions_never_see_test_labels(kind: ModelKind) -> No
         fit_predict_fold(leaky, test, ["a", "b", "c"], kind, test_start=test_start)
 
 
+def _rolling_cands(seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    rows = []
+    t = pd.Timestamp("2022-01-03 08:00", tz=UTC)
+    while t < pd.Timestamp("2024-12-20", tz=UTC):
+        hold = pd.Timedelta(hours=int(rng.integers(1, 40)))
+        rows.append((str(t), str(t + hold), float(rng.normal())))
+        t += pd.Timedelta(hours=int(rng.integers(3, 30)))
+    cands = _cands(rows)
+    cands["f0"] = rng.normal(size=len(cands))
+    return cands
+
+
+def test_forward_inner_calibration_never_trains_on_future_blocks() -> None:
+    cands = _rolling_cands(21)
+    folds = walk_forward_folds(
+        cands,
+        train_start=pd.Timestamp("2022-01-01", tz=UTC),
+        first_test=pd.Timestamp("2023-01-01", tz=UTC),
+        end=VAULT_CUTOFF,
+    )
+    checked = 0
+    for fold in folds:
+        train = cands.iloc[fold.train_idx]
+        splits = forward_inner_splits(
+            pd.DatetimeIndex(train["entry_time"]), pd.DatetimeIndex(train["exit_time"]),
+            n_blocks=4,
+        )
+        assert len(splits) == 3
+        for val_start, tr_mask, val_mask in splits:
+            inner_train, inner_val = train[tr_mask], train[val_mask]
+            assert len(inner_train) > 0 and len(inner_val) > 0
+            limit = inner_val["entry_time"].min() - EMBARGO
+            assert inner_train["exit_time"].max() < limit
+            assert inner_train["entry_time"].max() < limit
+            assert (inner_val["entry_time"] >= val_start).all()
+            checked += 1
+    assert checked == 3 * len(folds)
+
+
+def test_fit_predict_fold_uses_forward_only_inner_splits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.ml.meta_labeler as ml
+
+    seen: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    real = ml.forward_inner_splits
+
+    def spy(entry: pd.DatetimeIndex, exit_: pd.DatetimeIndex, **kw: object) -> list[
+        tuple[pd.Timestamp, np.ndarray, np.ndarray]
+    ]:
+        out = real(entry, exit_, **kw)  # type: ignore[arg-type]
+        for _, tr, va in out:
+            if tr.any() and va.any():
+                seen.append((pd.Timestamp(exit_[tr].max()), pd.Timestamp(entry[va].min())))
+        return out
+
+    monkeypatch.setattr(ml, "forward_inner_splits", spy)
+    cands = _rolling_cands(22)
+    test_start = pd.Timestamp("2024-01-01", tz=UTC)
+    train = cands[cands["exit_time"] < test_start - EMBARGO]
+    test = cands[cands["entry_time"] >= test_start]
+    for kind in ModelKind:
+        fit_predict_fold(train, test, ["f0"], kind, test_start=test_start)
+    assert len(seen) == 2 * 3
+    assert all(last_exit < first_val - EMBARGO for last_exit, first_val in seen)
+
+
 def test_platt_calibrator_is_monotone() -> None:
     rng = np.random.default_rng(5)
     raw = rng.uniform(0.05, 0.95, 400)
@@ -358,6 +427,20 @@ def test_label_candidates_are_isolated_and_exact(gold: pd.DataFrame) -> None:
     assert len(res.trades) == 1
     assert cands.iloc[3]["net_r"] == pytest.approx(res.trades[0].r_multiple, abs=1e-12)
     assert cands.iloc[3]["exit_time"] == res.trades[0].exit_time
+    tf = res.trade_frame()
+    assert (tf["mae_r"] <= 0.0).all()
+    if str(tf["exit_reason"].iloc[0]) == "SL":
+        assert float(tf["mae_r"].iloc[0]) <= -1.0 + 1e-12  # stop fill = open-trade trough
+
+
+def test_engine_records_mae_trough(gold: pd.DataFrame) -> None:
+    strat = _FixedSignals({k: (1 if k % 2 else -1) for k in range(100, 860, 40)})
+    res = run_backtest(gold, strat, _cfg(), strategy_frame=strat.compute(gold))
+    tf = res.trade_frame()
+    assert len(tf) > 5 and (tf["mae_r"] <= 0.0).all()
+    sl = tf[tf["exit_reason"] == "SL"]
+    assert len(sl) and (sl["mae_r"] <= -1.0 + 1e-12).all()
+    assert (tf["mae_r"] <= np.minimum(tf["r_multiple"], 0.0) + 0.05).all()
 
 
 def test_engine_per_bar_meta_prob_is_gated_by_the_firewall(gold: pd.DataFrame) -> None:
@@ -431,3 +514,38 @@ def test_monte_carlo_halt_probability_and_throttle() -> None:
         run_monte_carlo(np.array([1.0, np.nan]))
     with pytest.raises(ValueError):
         run_monte_carlo(np.ones(3), risk_scale=np.full(3, 1.5))
+    with pytest.raises(ValueError):
+        run_monte_carlo(np.ones(3), mae_r=np.ones(2))
+
+
+def test_monte_carlo_mae_trough_increases_max_dd() -> None:
+    r = np.full(30, 1.0)
+    flat = run_monte_carlo(r, n_sims=50)
+    deep = run_monte_carlo(r, mae_r=np.full(30, -0.9), n_sims=50)
+    assert flat.median_max_dd_pct == 0.0  # all winners, no open-trade trough
+    assert deep.median_max_dd_pct == pytest.approx(0.9, rel=1e-9)  # 1% risk x 0.9R trough
+    np.testing.assert_array_equal(flat.final_equity, deep.final_equity)  # exits unchanged
+    pos = run_monte_carlo(r, mae_r=np.full(30, 0.9), n_sims=50)  # magnitude convention
+    np.testing.assert_array_equal(pos.max_dd_pct, deep.max_dd_pct)
+
+
+def test_monte_carlo_open_trough_can_halt_a_winning_trade() -> None:
+    mc = run_monte_carlo(np.array([2.5]), mae_r=np.array([-8.5]), n_sims=20)
+    assert mc.p_halt == 100.0  # 8.5% open drawdown latches the 8% halt ...
+    assert mc.p_profitable == 100.0  # ... yet the trade still exits at +2.5R
+    np.testing.assert_allclose(mc.final_equity, 10_000.0 * 1.025)
+    np.testing.assert_allclose(mc.max_dd_pct, 8.5)
+    # After the latch no further trade is taken.
+    seq = run_monte_carlo(np.full(6, 2.5), mae_r=np.full(6, -8.5), n_sims=20)
+    np.testing.assert_allclose(seq.final_equity, 10_000.0 * 1.025)
+    assert run_monte_carlo(np.array([2.5]), mae_r=np.array([-7.9]), n_sims=5).p_halt == 0.0
+
+
+def test_monte_carlo_degraded_edge_stress() -> None:
+    r = np.array([0.1, 0.12, 0.1, 0.14] * 10)
+    base = run_monte_carlo(r, n_sims=300)
+    stressed = run_monte_carlo(r, stress_shift_r=-0.15, n_sims=300)
+    assert base.p_profitable == 100.0 and stressed.p_profitable == 0.0
+    assert stressed.median_max_dd_pct > base.median_max_dd_pct == 0.0
+    again = run_monte_carlo(r, stress_shift_r=-0.15, n_sims=300)
+    np.testing.assert_array_equal(stressed.final_equity, again.final_equity)
