@@ -139,12 +139,15 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 ```
 src/
   risk/firewall.py   # deterministic RiskFirewall (the gate)
-  data/              # market data ingestion (no look-ahead)
-  strategy/          # setup detection (symbolic)
+  data/              # market data ingestion (no look-ahead); Dukascopy Bid+Ask M15 loader
+  strategy/          # setup detection (symbolic, strictly causal: bars <= t, act at t+1 open)
+  backtest/          # zero-leakage Bid/Ask engine; every entry goes through RiskFirewall
   ml/                # meta-labelling models -> meta_prob only
   execution/         # broker adapters (must honour RiskDecision.ticket verbatim)
   macro/             # macro / news calendar -> is_news_blackout
 tests/
+scripts/             # entry points, e.g. run_stage2_baseline.py
+data/                # git-ignored caches: raw/ (Parquet bars), backtests/ (trade logs)
 ```
 
 ## Commands
