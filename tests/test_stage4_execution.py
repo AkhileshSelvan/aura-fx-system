@@ -20,7 +20,13 @@ import pytest
 from src.backtest.engine import BacktestConfig, ExitMode, run_backtest
 from src.execution.broker import BrokerAdapter
 from src.execution.paper_broker import PaperBroker
-from src.execution.state import AccountState, AuditRecord, PositionRecord, SQLiteStateStore
+from src.execution.state import (
+    AccountState,
+    AuditRecord,
+    CommitResult,
+    PositionRecord,
+    SQLiteStateStore,
+)
 from src.execution.telegram_bot import (
     CommandController,
     NullNotifier,
@@ -28,6 +34,7 @@ from src.execution.telegram_bot import (
     notifier_from_env,
 )
 from src.macro.news_guard import (
+    CALENDAR_EMPTY_OR_INVALID,
     CALENDAR_EXPIRED_OR_MISSING,
     DEFAULT_CALENDAR_PATH,
     ROLLOVER,
@@ -94,11 +101,16 @@ def artifact_dir(gold: pd.DataFrame, eur: pd.DataFrame,
     )
 
 
-def _calendar(path: Path, events: list[dict[str, str]], *, valid_from: str = "2021-01-01",
+_FAR_EVENT = [{"event": "CPI", "time_utc": "2021-01-13T13:30:00Z"}]  # never near test bars
+
+
+def _calendar(path: Path, events: list[dict[str, str]] | None = None, *,
+              valid_from: str = "2021-01-01",
               valid_through: str = "2030-01-01") -> Path:
     path.write_text(json.dumps({
         "version": "test", "valid_from_utc": f"{valid_from}T00:00:00Z",
-        "valid_through_utc": f"{valid_through}T00:00:00Z", "events": events,
+        "valid_through_utc": f"{valid_through}T00:00:00Z",
+        "events": _FAR_EVENT if events is None else events,
     }))
     return path
 
@@ -121,7 +133,7 @@ def _store(tmp_path: Path, name: str = "state.sqlite") -> SQLiteStateStore:
 
 
 def _clear_guard(tmp_path: Path) -> MacroNewsGuard:
-    return MacroNewsGuard(_calendar(tmp_path / "cal.json", []))
+    return MacroNewsGuard(_calendar(tmp_path / "cal.json"))
 
 
 # --------------------------------------------------------------------------------------------
@@ -238,10 +250,10 @@ def test_news_guard_rollover_and_event_window(tmp_path: Path) -> None:
 
 
 def test_news_guard_fails_closed_on_expired_missing_or_bad_calendar(tmp_path: Path) -> None:
-    exp = MacroNewsGuard(_calendar(tmp_path / "e.json", [], valid_through="2026-06-01"))
+    exp = MacroNewsGuard(_calendar(tmp_path / "e.json", valid_through="2026-06-01"))
     chk = exp.check(_t("2026-06-02T10:00:00"))
     assert chk.is_blackout and chk.reason == CALENDAR_EXPIRED_OR_MISSING
-    early = MacroNewsGuard(_calendar(tmp_path / "f.json", [], valid_from="2027-01-01"))
+    early = MacroNewsGuard(_calendar(tmp_path / "f.json", valid_from="2027-01-01"))
     assert early.check(_t("2026-06-02T10:00:00")).reason == CALENDAR_EXPIRED_OR_MISSING
     missing = MacroNewsGuard(tmp_path / "nope.json")
     assert missing.check(_t("2026-12-02T10:00:00")).reason == CALENDAR_EXPIRED_OR_MISSING
@@ -250,7 +262,7 @@ def test_news_guard_fails_closed_on_expired_missing_or_bad_calendar(tmp_path: Pa
     assert MacroNewsGuard(tmp_path / "bad.json").check(_t("2026-12-02T10:00:00")).is_blackout
     _calendar(tmp_path / "u.json", [{"event": "GDP", "time_utc": "2026-12-04T13:30:00Z"}])
     assert MacroNewsGuard(tmp_path / "u.json").check(_t("2026-12-02T10:00:00")).is_blackout
-    ok = MacroNewsGuard(_calendar(tmp_path / "ok.json", []))
+    ok = MacroNewsGuard(_calendar(tmp_path / "ok.json"))
     assert ok.check(datetime(2026, 12, 2, 10)).is_blackout  # naive time => fail closed
 
 
@@ -281,7 +293,7 @@ def _position(entry: str = "2026-12-01T10:00:00Z") -> PositionRecord:
 
 
 def _commit(store: SQLiteStateStore, bar: str, *, halt: bool = False,
-            opened: list[PositionRecord] | None = None) -> bool:
+            opened: list[PositionRecord] | None = None) -> CommitResult:
     a = store.load_account()
     ts = pd.Timestamp(bar)
     state = AccountState(**{**{f: getattr(a, f) for f in AccountState.__slots__},
@@ -308,44 +320,56 @@ def test_sqlite_idempotent_commit_and_crash_recovery(tmp_path: Path) -> None:
     assert pos == [_position()]  # every ticket field survives (Decimal-exact)
     _commit(again, "2026-12-01T12:00:00Z", halt=False)  # commit can never clear the latch
     assert again.load_account().halt_latched
-    with pytest.raises(Exception, match="UNIQUE"):  # DB-level: one open trade per symbol
-        _commit(again, "2026-12-01T13:00:00Z", opened=[_position("2026-12-01T13:00:00Z")])
-    assert again.count("open_positions") == 1  # the failed bar rolled back atomically
-    assert again.load_account().last_processed_bar_utc == pd.Timestamp("2026-12-01T12:00:00Z")
+    # halt latched + paused: commit_bar's in-lock flag re-check refuses any new entry
+    res = _commit(again, "2026-12-01T13:00:00Z", opened=[_position("2026-12-01T13:00:00Z")])
+    assert not res and res.blocked_flag == "halt_latched"
+    assert again.count("open_positions") == 1
     again.close()
+    clean = _store(tmp_path, "clean.sqlite")
+    _commit(clean, "2026-12-01T10:00:00Z", opened=[_position()])
+    with pytest.raises(Exception, match="UNIQUE"):  # DB-level: one open trade per symbol
+        _commit(clean, "2026-12-01T13:00:00Z", opened=[_position("2026-12-01T13:00:00Z")])
+    assert clean.count("open_positions") == 1  # the failed bar rolled back atomically
+    assert clean.load_account().last_processed_bar_utc == pd.Timestamp("2026-12-01T10:00:00Z")
+    clean.close()
 
 
 # --------------------------------------------------------------------------------------------
 # 4. Telegram controller
+def _cmd(ctl: CommandController, text: str, who: object = 12345) -> str | None:
+    """An authorised-looking private message from ``who`` (chat id == sender id)."""
+    return ctl.handle(text, chat_id=who, chat_type="private", from_id=who)
+
+
 # --------------------------------------------------------------------------------------------
 def test_telegram_rejects_unauthorized_chat(tmp_path: Path) -> None:
     store = _store(tmp_path)
     ctl = CommandController(store, "12345")
-    assert ctl.handle(99999, "/pause") is None
-    assert ctl.handle("-12345", "/kill") is None
+    assert _cmd(ctl, "/pause", 99999) is None
+    assert _cmd(ctl, "/kill", "-12345") is None
     a = store.load_account()
     assert not a.manual_paused and not a.kill_switch_active
-    assert CommandController(store, "").handle("", "/pause") is None  # unset id never matches
+    assert _cmd(CommandController(store, ""), "/pause", "") is None  # unset id never matches
     assert not store.load_account().manual_paused
 
 
 def test_telegram_pause_resume_and_resume_cannot_override_halt_or_kill(tmp_path: Path) -> None:
     store = _store(tmp_path)
     ctl = CommandController(store, "12345")
-    assert "PAUSED" in (ctl.handle(12345, "/pause") or "")
+    assert "PAUSED" in (_cmd(ctl, "/pause", 12345) or "")
     assert store.load_account().manual_paused
-    assert "RESUMED" in (ctl.handle("12345", "/resume") or "")
+    assert "RESUMED" in (_cmd(ctl, "/resume", "12345") or "")
     assert not store.load_account().manual_paused
-    assert "flat" in (ctl.handle(12345, "/positions") or "")
+    assert "flat" in (_cmd(ctl, "/positions", 12345) or "")
     _commit(store, "2026-12-01T10:00:00Z", halt=True)
-    reply = ctl.handle(12345, "/resume") or ""
+    reply = _cmd(ctl, "/resume", 12345) or ""
     assert "BLOCKED" in reply and store.load_account().halt_latched
     store2 = _store(tmp_path, "k.sqlite")
     ctl2 = CommandController(store2, "12345")
-    ctl2.handle(12345, "/kill")
-    assert "BLOCKED" in (ctl2.handle(12345, "/resume") or "")
+    _cmd(ctl2, "/kill", 12345)
+    assert "BLOCKED" in (_cmd(ctl2, "/resume", 12345) or "")
     assert store2.load_account().kill_switch_active
-    status = ctl2.handle(12345, "/status") or ""
+    status = _cmd(ctl2, "/status", 12345) or ""
     assert "KILL_SWITCH" in status and "STANDARD" in status
 
 
@@ -353,8 +377,10 @@ def test_telegram_poll_uses_offset_and_filters_chat(tmp_path: Path) -> None:
     store = _store(tmp_path)
     calls: list[tuple[str, dict[str, str]]] = []
     updates = [
-        {"update_id": 7, "message": {"chat": {"id": 666}, "text": "/kill"}},
-        {"update_id": 8, "message": {"chat": {"id": 12345}, "text": "/pause"}},
+        {"update_id": 7, "message": {"chat": {"id": 666, "type": "private"},
+                                     "from": {"id": 666}, "text": "/kill"}},
+        {"update_id": 8, "message": {"chat": {"id": 12345, "type": "private"},
+                                     "from": {"id": 12345}, "text": "/pause"}},
     ]
 
     def transport(url: str, fields: Mapping[str, str], timeout: float) -> Mapping[str, Any]:
@@ -370,7 +396,7 @@ def test_telegram_poll_uses_offset_and_filters_chat(tmp_path: Path) -> None:
     assert a.manual_paused and not a.kill_switch_active
     sends = [f for m, f in calls if m == "sendMessage"]
     assert len(sends) == 1 and sends[0]["chat_id"] == "12345"
-    assert store.kv_get("telegram_update_offset") == "9"
+    assert store.last_telegram_update_id() == 8
     assert bot.poll_commands(CommandController(store, "12345"), store) == 0
     assert calls[-1][1]["offset"] == "9"
 
@@ -447,7 +473,7 @@ def test_paper_broker_gates_floor_news_pause_kill(gold: pd.DataFrame, eur: pd.Da
     assert rep.decisions["META_PROB_BELOW_FLOOR"] > 0
 
     news = _store(tmp_path, "news.sqlite")
-    expired = MacroNewsGuard(_calendar(tmp_path / "x.json", [], valid_through="2021-06-01"))
+    expired = MacroNewsGuard(_calendar(tmp_path / "x.json", valid_through="2021-06-01"))
     rep = PaperBroker(news, ConstPredictor(0.80), expired).process_bars(
         gold, eur, start_utc=start)
     assert rep.approved == 0 and rep.news_blocked > 0
@@ -472,7 +498,7 @@ def test_kill_switch_flattens_on_next_bar(gold: pd.DataFrame, eur: pd.DataFrame,
                                  >= pd.Timedelta(hours=3), "entry_time"].iloc[0])
     broker.process_bars(gold, eur, start_utc=start, through_utc=entry)
     assert len(store.load_open_positions()) == 1
-    store.activate_kill_switch()
+    store.activate_kill_switch(pd.Timestamp(gold.index[0]))  # requested long ago
     rep = broker.process_bars(gold, eur, start_utc=start)
     hist = store.trade_history()
     kill = [t for t in hist if t["exit_reason"] == "KILL_SWITCH"]
@@ -487,7 +513,7 @@ def test_halt_latch_blocks_entries_and_survives_resume(gold: pd.DataFrame, eur: 
     start = pd.Timestamp("2022-02-01 00:00:00+00:00")
     store = _store(tmp_path)
     _commit(store, f"{start - pd.Timedelta(hours=1):%Y-%m-%dT%H:%M:%SZ}", halt=True)
-    CommandController(store, "1").handle(1, "/resume")
+    CommandController(store, "1").handle("/resume", chat_id=1, chat_type="private", from_id=1)
     rep = PaperBroker(store, ConstPredictor(0.80), _clear_guard(tmp_path)).process_bars(
         gold, eur, start_utc=start)
     assert rep.approved == 0 and rep.decisions["HALT_LATCHED"] > 0
@@ -530,21 +556,6 @@ def test_drift_watchdog_flags_losing_streak(tmp_path: Path) -> None:
     assert any("DRIFT" in w for w in h.warnings)
 
 
-def test_complete_h1_drops_unfinished_hour() -> None:
-    from src.execution.feeds import complete_h1
-
-    idx = pd.date_range("2026-12-01 08:00", periods=7, freq="15min", tz=UTC_, name="timestamp")
-    m15 = pd.DataFrame({f"{s}_{p}": 100.0 + (0.1 if s == "ask" else 0.0)
-                        for s in ("bid", "ask") for p in ("open", "high", "low", "close")},
-                       index=idx)
-    m15["volume"] = 1.0
-    m15["spread"] = 0.1
-    # 08:00 hour complete (4 bars); 09:00 hour has only 3 of 4 M15 bars -> dropped.
-    out = complete_h1(m15, pd.Timestamp("2026-12-01 10:00", tz=UTC_))
-    assert list(out.index) == [pd.Timestamp("2026-12-01 08:00", tz=UTC_)]
-    assert complete_h1(m15, pd.Timestamp("2026-12-01 09:00", tz=UTC_)).index.max() == idx[0]
-
-
 class _FakeFeed:
     def __init__(self, bars: Mapping[str, pd.DataFrame]) -> None:
         self.bars = bars
@@ -566,3 +577,337 @@ def test_run_once_is_idempotent_per_hour(gold: pd.DataFrame, eur: pd.DataFrame,
     later = broker.run_once(now + pd.Timedelta(hours=3))
     assert later.bars_processed == 3
     assert store.load_account().last_processed_bar_utc == pd.Timestamp(gold.index[2003])
+
+
+# --------------------------------------------------------------------------------------------
+# 6. Regression tests for the Stage 4 adversarial audit (8 reproduced defects)
+# --------------------------------------------------------------------------------------------
+START = pd.Timestamp("2022-02-01 00:00:00+00:00")
+
+
+def _long_trade_entry(gold: pd.DataFrame, min_hours: int) -> pd.Timestamp:
+    ref = _engine_trades(gold, START, 0.80)
+    held = ref["exit_time"] - ref["entry_time"] >= pd.Timedelta(hours=min_hours)
+    return pd.Timestamp(ref.loc[held, "entry_time"].iloc[0])
+
+
+def _audit(store: SQLiteStateStore, bar: pd.Timestamp) -> dict[str, Any]:
+    rows = [r for r in store.audit_rows() if r["bar_utc"] == f"{bar:%Y-%m-%dT%H:%M:%SZ}"]
+    assert len(rows) == 1
+    return rows[0]
+
+
+def test_audit1_concurrent_kill_before_commit_aborts_entry(
+    gold: pd.DataFrame, eur: pd.DataFrame, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = _long_trade_entry(gold, 1)
+    store = _store(tmp_path)
+    broker = PaperBroker(store, ConstPredictor(0.80), _clear_guard(tmp_path))
+    broker.process_bars(gold, eur, start_utc=START, through_utc=entry - pd.Timedelta(hours=1))
+    cash_before = store.load_account().equity
+    original = store.commit_bar
+    raced: list[bool] = []
+
+    def racing_commit(**kw: Any) -> CommitResult:
+        if not raced:  # a Telegram /kill lands from another connection mid-evaluation
+            raced.append(True)
+            other = SQLiteStateStore(tmp_path / "state.sqlite")
+            other.activate_kill_switch(entry + pd.Timedelta(hours=5))
+            other.close()
+        return original(**kw)
+
+    monkeypatch.setattr(store, "commit_bar", racing_commit)
+    rep = broker.process_bars(gold, eur, start_utc=START, through_utc=entry)
+    assert rep.concurrent_blocks == 1 and rep.bars_processed == 1
+    row = _audit(store, entry)
+    assert row["decision"] == "CONCURRENT_OPERATOR_BLOCK"
+    assert "kill_switch_active" in row["reason"]
+    assert store.count("open_positions") == 0 and store.count("trade_history") == 0
+    acct = store.load_account()
+    assert acct.equity == cash_before  # no commission charged for the aborted entry
+    assert acct.last_processed_bar_utc == entry  # the bar itself still committed
+
+
+class _PartnerDownFeed:
+    def __init__(self, gold: pd.DataFrame) -> None:
+        self.gold = gold
+
+    def fetch_h1(self, symbol: str, end_exclusive: pd.Timestamp) -> pd.DataFrame:
+        if symbol != "XAUUSD":
+            raise TimeoutError("EURUSD feed timed out")
+        return self.gold[self.gold.index < end_exclusive]
+
+
+def test_audit2_kill_flattens_with_bad_artifact_and_partner_timeout(
+    gold: pd.DataFrame, eur: pd.DataFrame, artifact_dir: Path, tmp_path: Path
+) -> None:
+    entry = _long_trade_entry(gold, 3)
+    store = _store(tmp_path)
+    PaperBroker(store, ConstPredictor(0.80), _clear_guard(tmp_path)).process_bars(
+        gold, eur, start_utc=START, through_utc=entry)
+    assert len(store.load_open_positions()) == 1
+    bad = tmp_path / "bad_art"
+    bad.mkdir()
+    (bad / "manifest.json").write_bytes((artifact_dir / "manifest.json").read_bytes())
+    (bad / "model.joblib").write_bytes((artifact_dir / "model.joblib").read_bytes() + b"x")
+    with pytest.raises(ArtifactIntegrityError):
+        load_artifact(bad)  # => run-once continues with predictor=None
+    kill_at = entry + pd.Timedelta(hours=1)
+    store.activate_kill_switch(kill_at)
+    broker = PaperBroker(store, None, _clear_guard(tmp_path), feed=_PartnerDownFeed(gold),
+                         max_entry_lag_minutes=90)
+    rep = broker.run_once(kill_at + pd.Timedelta(hours=1, minutes=5))
+    assert rep.bars_processed == 1
+    assert rep.entry_block_reason is not None and "unavailable" in rep.entry_block_reason
+    assert any(e.kind == "ENTRIES_DISABLED" for e in rep.events)
+    hist = [t for t in store.trade_history() if t["exit_reason"] == "KILL_SWITCH"]
+    assert len(hist) == 1 and hist[0]["entry_time_utc"] == f"{entry:%Y-%m-%dT%H:%M:%SZ}"
+    assert hist[0]["exit_time_utc"] == f"{kill_at:%Y-%m-%dT%H:%M:%SZ}"
+    assert store.count("open_positions") == 0
+
+
+def _m15(stamps: list[str]) -> pd.DataFrame:
+    idx = pd.DatetimeIndex(pd.to_datetime(stamps, utc=True), name="timestamp")
+    df = pd.DataFrame({f"{s}_{p}": 100.0 + (0.1 if s == "ask" else 0.0)
+                       for s in ("bid", "ask") for p in ("open", "high", "low", "close")},
+                      index=idx)
+    df["volume"] = 1.0
+    df["spread"] = 0.1
+    return df
+
+
+def test_audit3_incomplete_h1_hours_are_rejected() -> None:
+    from src.execution.feeds import complete_h1
+
+    end = pd.Timestamp("2026-12-01 12:00", tz=UTC_)
+    hours = {  # 08 complete; 09 missing :00 open; 10 missing :15; 11 only 3 bars (lagging)
+        "08": ["00", "15", "30", "45"], "09": ["15", "30", "45"],
+        "10": ["00", "30", "45"], "11": ["00", "15", "30"],
+    }
+    stamps = [f"2026-12-01 {h}:{m}" for h, ms in hours.items() for m in ms]
+    out = complete_h1(_m15(stamps), end)
+    assert list(out.index) == [pd.Timestamp("2026-12-01 08:00", tz=UTC_)]
+    full = [f"2026-12-01 {h}:{m}" for h in ("08", "09") for m in ("00", "15", "30", "45")]
+    assert len(complete_h1(_m15(full), end)) == 2
+    assert len(complete_h1(_m15(full), pd.Timestamp("2026-12-01 09:59", tz=UTC_))) == 1
+
+
+def test_audit4a_newer_artifact_never_scores_older_catchup_bar(
+    gold: pd.DataFrame, eur: pd.DataFrame, artifact_dir: Path, tmp_path: Path
+) -> None:
+    art = load_artifact(artifact_dir)  # data cutoff 2022-05-15
+    store = _store(tmp_path)
+    rep = PaperBroker(store, art, _clear_guard(tmp_path)).process_bars(
+        gold, eur, start_utc=pd.Timestamp("2022-04-01", tz=UTC_))
+    assert rep.decisions["ARTIFACT_CUTOFF_CONFLICT"] > 0
+    cutoff = f"{art.data_cutoff_utc:%Y-%m-%dT%H:%M:%SZ}"
+    for r in store.audit_rows():
+        if r["signal_bar_utc"] is not None and r["signal_bar_utc"] <= cutoff:
+            assert r["decision"] in ("ARTIFACT_CUTOFF_CONFLICT", "SIGNAL_BEFORE_START",
+                                     "NO_CONTIGUOUS_NEXT_BAR", "SYMBOL_ALREADY_OPEN")
+            assert r["decision"] != "APPROVED"
+    assert all(t["entry_time_utc"] > cutoff for t in store.trade_history())
+
+
+def test_audit4b_timestamped_kill_is_never_retroactive(
+    gold: pd.DataFrame, eur: pd.DataFrame, tmp_path: Path
+) -> None:
+    entry = _long_trade_entry(gold, 4)
+    store = _store(tmp_path)
+    broker = PaperBroker(store, ConstPredictor(0.80), _clear_guard(tmp_path))
+    broker.process_bars(gold, eur, start_utc=START, through_utc=entry)
+    kill_bar = entry + pd.Timedelta(hours=2)
+    store.activate_kill_switch(kill_bar + pd.Timedelta(minutes=20))  # arrives intra-bar
+    broker.process_bars(gold, eur, start_utc=START,
+                        through_utc=entry + pd.Timedelta(hours=1))  # catch-up bar: no flatten
+    assert len(store.load_open_positions()) == 1
+    broker.process_bars(gold, eur, start_utc=START, through_utc=kill_bar)
+    hist = [t for t in store.trade_history()
+            if t["entry_time_utc"] == f"{entry:%Y-%m-%dT%H:%M:%SZ}"]
+    assert len(hist) == 1 and hist[0]["exit_reason"] == "KILL_SWITCH"
+    assert hist[0]["exit_time_utc"] == f"{kill_bar + pd.Timedelta(hours=1):%Y-%m-%dT%H:%M:%SZ}"
+    side = "bid" if hist[0]["direction"] == 1 else "ask"
+    assert Decimal(hist[0]["exit_price"]) == Decimal(str(gold.loc[kill_bar, f"{side}_close"]))
+
+
+def test_audit4c_stale_catchup_blocks_entries_but_manages_exits(
+    gold: pd.DataFrame, eur: pd.DataFrame, tmp_path: Path
+) -> None:
+    entry = _long_trade_entry(gold, 2)
+    store = _store(tmp_path)
+    live = PaperBroker(store, ConstPredictor(0.80), _clear_guard(tmp_path),
+                       max_entry_lag_minutes=90)
+    live.process_bars(gold, eur, start_utc=START, through_utc=entry,
+                      wall_clock_utc=entry + pd.Timedelta(hours=1, minutes=5))
+    assert len(store.load_open_positions()) == 1  # fresh bar: entry allowed
+    woke = pd.Timestamp(gold.index[-1]) + pd.Timedelta(hours=1, minutes=5)  # laptop wakes up
+    rep = live.process_bars(gold, eur, start_utc=START, wall_clock_utc=woke)
+    assert rep.approved == 0 and rep.decisions["STALE_CATCHUP_BAR"] > 0
+    hist = [t for t in store.trade_history()
+            if t["entry_time_utc"] == f"{entry:%Y-%m-%dT%H:%M:%SZ}"]
+    assert len(hist) == 1 and hist[0]["exit_reason"] in ("SL", "TP", "TIME")  # still managed
+    assert all(t["entry_time_utc"] <= f"{entry:%Y-%m-%dT%H:%M:%SZ}"
+               for t in store.trade_history())  # nothing entered during the catch-up
+    assert store.count("open_positions") == 0
+
+
+def test_audit5_opening_mark_breach_on_no_signal_bar_latches_halt(tmp_path: Path) -> None:
+    idx = pd.DatetimeIndex(["2026-12-01 09:00", "2026-12-01 10:00"], tz=UTC_, name="timestamp")
+    bars = pd.DataFrame(index=idx)
+    for p, v in (("open", [2000.0, 1905.0]), ("high", [2001.0, 2000.5]),
+                 ("low", [1999.0, 1900.0]), ("close", [2000.0, 1999.0])):
+        bars[f"bid_{p}"] = v
+        bars[f"ask_{p}"] = [x + 0.3 for x in v]
+    bars["volume"] = 1.0
+    bars["spread"] = 0.3
+    store = _store(tmp_path)
+    pos = PositionRecord(
+        symbol="XAUUSD", direction=1, lots=Decimal("1.00"), entry_price=Decimal("2000.000"),
+        broker_hard_sl=Decimal("1000.000"), broker_hard_tp=Decimal("3000.000"),
+        vertical_exit_utc=idx[1] + pd.Timedelta(days=1), risk_amount=Decimal("100"),
+        commission_amount=Decimal("0"), usd_beta=-1, entry_time_utc=idx[0],
+        signal_time_utc=idx[0] - pd.Timedelta(hours=1), meta_prob_eq=0.7, p_win=None,
+        pred_er=None, risk_pct=1.0,
+    )
+    _commit(store, "2026-12-01T09:00:00Z", opened=[pos])
+    rep = PaperBroker(store, ConstPredictor(0.8), _clear_guard(tmp_path)).process_bars(
+        bars, None, start_utc=idx[1])
+    row = _audit(store, idx[1])
+    assert row["decision"] == "NO_SIGNAL"
+    assert float(row["equity_close"]) >= 9_900.0  # recovered to -1 % by the close ...
+    acct = store.load_account()
+    assert acct.halt_latched  # ... but the -9.5 % opening mark latched the 8 % halt
+    assert any(e.kind == "DD_HALT" for e in rep.events)
+    assert acct.peak_equity == 10_000.0  # opening mark never raises the high-water mark
+
+
+def _clone_artifact(src: Path, dst: Path, edit: dict[str, Any] | None = None,
+                    payload: bytes | None = None) -> Path:
+    dst.mkdir()
+    raw = payload if payload is not None else (src / "model.joblib").read_bytes()
+    (dst / "model.joblib").write_bytes(raw)
+    m = json.loads((src / "manifest.json").read_text())
+    if payload is not None:
+        import hashlib
+
+        m["sha256"] = hashlib.sha256(raw).hexdigest()
+    m.update(edit or {})
+    (dst / "manifest.json").write_text(json.dumps(m))
+    return dst
+
+
+def test_audit6_embedded_metadata_binding_and_single_read(
+    artifact_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    import joblib
+
+    import src.ml.model_store as ms
+
+    with pytest.raises(ValueError, match="embedded data_cutoff_utc"):
+        load_artifact(_clone_artifact(artifact_dir, tmp_path / "a",
+                                      {"data_cutoff_utc": "2022-01-01T00:00:00Z"}))
+    with pytest.raises(ValueError, match="schema_version"):
+        load_artifact(_clone_artifact(artifact_dir, tmp_path / "b", {"schema_version": 2}))
+    with pytest.raises(ValueError, match="embedded model_id"):
+        load_artifact(_clone_artifact(artifact_dir, tmp_path / "c", {"model_id": "other"}))
+    bundle = joblib.load(artifact_dir / "model.joblib")
+    assert bundle["schema_version"] == ms.SCHEMA_VERSION == 1
+    legacy = {k: v for k, v in bundle.items() if k not in ("model_id", "data_cutoff_utc")}
+    buf = io.BytesIO()
+    joblib.dump(legacy, buf)  # a validly checksummed payload WITHOUT embedded identity
+    with pytest.raises(ValueError, match="lacks embedded"):
+        load_artifact(_clone_artifact(artifact_dir, tmp_path / "d", payload=buf.getvalue()))
+
+    seen: list[object] = []
+    real_load = joblib.load
+
+    def spy(arg: object) -> Any:
+        seen.append(arg)
+        return real_load(arg)
+
+    reads: list[Path] = []
+    real_read = Path.read_bytes
+
+    def counting_read(self: Path) -> bytes:
+        reads.append(self)
+        return real_read(self)
+
+    monkeypatch.setattr(joblib, "load", spy)  # model_store calls joblib.load(...)
+    monkeypatch.setattr(Path, "read_bytes", counting_read)
+    art = load_artifact(artifact_dir)
+    assert len(seen) == 1 and isinstance(seen[0], io.BytesIO)  # never re-opened from disk
+    assert [p.name for p in reads] == ["model.joblib"]  # hashed bytes == unpickled bytes
+    assert art.model_id == bundle["model_id"]
+
+
+def test_audit7_telegram_command_and_offset_are_atomic_and_private_only(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    ctl = CommandController(store, "12345")
+    assert ctl.handle("/pause", chat_id=12345, chat_type="group", from_id=12345) is None
+    assert ctl.handle("/pause", chat_id=12345, chat_type="supergroup", from_id=12345) is None
+    assert ctl.handle("/kill", chat_id=12345, chat_type="private", from_id=777) is None
+    assert ctl.handle("/kill", chat_id=777, chat_type="private", from_id=12345) is None
+    a = store.load_account()
+    assert not a.manual_paused and not a.kill_switch_active
+
+    sent_at = 1_764_000_000  # message date (unix seconds)
+    updates = [
+        {"update_id": 40, "message": {"chat": {"id": 12345, "type": "group"},
+                                      "from": {"id": 12345}, "text": "/pause"}},
+        {"update_id": 41, "message": {"chat": {"id": 12345, "type": "private"},
+                                      "from": {"id": 12345}, "text": "/kill",
+                                      "date": sent_at}},
+    ]
+
+    def transport(url: str, fields: Mapping[str, str], timeout: float) -> Mapping[str, Any]:
+        # Telegram re-delivers the same batch until the ack is seen: ignore the offset.
+        return {"ok": True, "result": updates} if url.endswith("getUpdates") else {"ok": True}
+
+    class CrashAfterApply(CommandController):
+        def handle(self, text: str, **kw: Any) -> str | None:
+            out = CommandController.handle(self, text, **kw)
+            if out is not None:
+                raise RuntimeError("power loss between apply and ack")
+            return out
+
+    bot = TelegramNotifier("T", "12345", transport=transport)
+    with pytest.raises(RuntimeError, match="power loss"):
+        bot.poll_commands(CrashAfterApply(store, "12345"), store)
+    a = store.load_account()
+    assert not a.kill_switch_active  # the /kill effect rolled back with its offset ...
+    assert store.last_telegram_update_id() == 40  # ... only the ignored group update acked
+    assert bot.poll_commands(CommandController(store, "12345"), store) == 1
+    a = store.load_account()
+    assert a.kill_switch_active and not a.manual_paused  # group /pause never applied
+    assert a.kill_requested_at_utc == pd.Timestamp(sent_at, unit="s", tz=UTC_)
+    assert store.last_telegram_update_id() == 41
+    assert bot.poll_commands(CommandController(store, "12345"), store) == 0  # no replay
+
+
+def test_audit8_empty_calendar_and_wall_clock_expiry_block_backlog(
+    gold: pd.DataFrame, eur: pd.DataFrame, tmp_path: Path
+) -> None:
+    empty = MacroNewsGuard(_calendar(tmp_path / "empty.json", []))
+    chk = empty.check(_t("2022-02-02T10:00:00"))
+    assert chk.is_blackout and chk.reason == CALENDAR_EMPTY_OR_INVALID
+    short = MacroNewsGuard(_calendar(tmp_path / "short.json", valid_through="2022-03-01"))
+    assert not short.check(_t("2022-02-02T10:00:00")).is_blackout
+    late = short.check(_t("2022-02-02T10:00:00"), _t("2022-03-05T10:00:00"))
+    assert late.is_blackout and late.reason == CALENDAR_EXPIRED_OR_MISSING
+
+    feb = pd.Timestamp("2022-02-28 23:00", tz=UTC_)
+    ok_store = _store(tmp_path, "ok.sqlite")
+    ok = PaperBroker(ok_store, ConstPredictor(0.80), short).process_bars(
+        gold, eur, start_utc=START, through_utc=feb)
+    assert ok.approved > 0
+    for guard, name in ((short, "late.sqlite"), (empty, "empty.sqlite")):
+        store = _store(tmp_path, name)
+        rep = PaperBroker(store, ConstPredictor(0.80), guard).process_bars(
+            gold, eur, start_utc=START, through_utc=feb,
+            wall_clock_utc=pd.Timestamp("2022-03-05 10:00", tz=UTC_))
+        assert rep.approved == 0 and rep.news_blocked > 0
+        assert store.count("trade_history") == 0

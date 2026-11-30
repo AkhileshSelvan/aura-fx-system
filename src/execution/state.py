@@ -44,6 +44,7 @@ __all__ = [
     "AccountState",
     "AuditRecord",
     "ClosedTrade",
+    "CommitResult",
     "PositionRecord",
     "SQLiteStateStore",
     "iso_utc",
@@ -67,6 +68,7 @@ CREATE TABLE IF NOT EXISTS account_state (
     halt_latched           INTEGER NOT NULL DEFAULT 0 CHECK (halt_latched IN (0, 1)),
     manual_paused          INTEGER NOT NULL DEFAULT 0 CHECK (manual_paused IN (0, 1)),
     kill_switch_active     INTEGER NOT NULL DEFAULT 0 CHECK (kill_switch_active IN (0, 1)),
+    kill_requested_at_utc  TEXT,
     last_processed_bar_utc TEXT,
     model_id               TEXT,
     schema_version         INTEGER NOT NULL
@@ -124,6 +126,10 @@ CREATE TABLE IF NOT EXISTS decision_audit_log (
     equity_close      TEXT    NOT NULL,
     drawdown_pct      REAL    NOT NULL
 );
+CREATE TABLE IF NOT EXISTS telegram_state (
+    id                      INTEGER PRIMARY KEY CHECK (id = 1),
+    last_telegram_update_id INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -162,6 +168,7 @@ class AccountState:
     kill_switch_active: bool
     last_processed_bar_utc: pd.Timestamp | None
     model_id: str | None
+    kill_requested_at_utc: pd.Timestamp | None = None
 
     def drawdown_pct(self, equity: float | None = None) -> float:
         eq = self.last_close_equity if equity is None else equity
@@ -232,6 +239,17 @@ class AuditRecord:
     drawdown_pct: float
 
 
+@dataclass(frozen=True, slots=True)
+class CommitResult:
+    """Outcome of :meth:`SQLiteStateStore.commit_bar` (truthy iff the bar was written)."""
+
+    committed: bool
+    blocked_flag: str | None = None
+
+    def __bool__(self) -> bool:
+        return self.committed
+
+
 def _opt_float(x: float | None) -> float | None:
     return None if x is None else float(x)
 
@@ -248,6 +266,9 @@ class SQLiteStateStore:
         self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(account_state)")}
+        if "kill_requested_at_utc" not in cols:  # forward migration of pre-fix databases
+            self._conn.execute("ALTER TABLE account_state ADD COLUMN kill_requested_at_utc TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -324,6 +345,11 @@ class SQLiteStateStore:
                 else None
             ),
             model_id=row["model_id"],
+            kill_requested_at_utc=(
+                parse_utc(row["kill_requested_at_utc"])
+                if row["kill_requested_at_utc"]
+                else None
+            ),
         )
 
     def set_model_id(self, model_id: str) -> None:
@@ -331,15 +357,64 @@ class SQLiteStateStore:
             c.execute("UPDATE account_state SET model_id = ? WHERE id = 1", (model_id,))
 
     # ---- operator controls (Telegram) ----------------------------------------------------
-    def set_manual_paused(self, paused: bool) -> None:
-        """``/pause`` / ``/resume``. Never touches ``halt_latched`` or ``kill_switch_active``."""
+    @contextmanager
+    def _maybe_tx(self, conn: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
+        """Join the caller's open transaction, or run in a fresh one."""
+        if conn is not None:
+            yield conn
+            return
         with self._tx() as c:
+            yield c
+
+    def set_manual_paused(self, paused: bool, *, conn: sqlite3.Connection | None = None) -> None:
+        """``/pause`` / ``/resume``. Never touches ``halt_latched`` or ``kill_switch_active``."""
+        with self._maybe_tx(conn) as c:
             c.execute("UPDATE account_state SET manual_paused = ? WHERE id = 1", (int(paused),))
 
-    def activate_kill_switch(self) -> None:
-        """``/kill``: latch the kill switch (flatten + no new entries from the next bar)."""
+    def activate_kill_switch(
+        self, requested_at_utc: datetime | pd.Timestamp, *, conn: sqlite3.Connection | None = None
+    ) -> None:
+        """``/kill``: latch the kill switch, timestamped.
+
+        The broker flattens only at the first bar OPEN ``>= kill_requested_at_utc`` (or at the
+        close of the bar during which it arrived) - never retroactively at an earlier price.
+        The earliest request wins if ``/kill`` is sent twice.
+        """
+        at = iso_utc(requested_at_utc)
+        with self._maybe_tx(conn) as c:
+            c.execute(
+                "UPDATE account_state SET kill_switch_active = 1, kill_requested_at_utc = "
+                "COALESCE(kill_requested_at_utc, ?) WHERE id = 1",
+                (at,),
+            )
+
+    @contextmanager
+    def telegram_update(self, update_id: int) -> Iterator[sqlite3.Connection | None]:
+        """One atomic transaction per Telegram update: command effect + offset advance.
+
+        Yields ``None`` (and changes nothing) if ``update_id`` was already applied, so a crash
+        between "apply" and "ack" can never replay a command.
+        """
         with self._tx() as c:
-            c.execute("UPDATE account_state SET kill_switch_active = 1 WHERE id = 1")
+            row = c.execute(
+                "SELECT last_telegram_update_id FROM telegram_state WHERE id = 1"
+            ).fetchone()
+            if row is not None and update_id <= int(row[0]):
+                yield None
+                return
+            yield c
+            c.execute(
+                "INSERT INTO telegram_state (id, last_telegram_update_id) VALUES (1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET last_telegram_update_id = excluded."
+                "last_telegram_update_id",
+                (update_id,),
+            )
+
+    def last_telegram_update_id(self) -> int | None:
+        row = self._conn.execute(
+            "SELECT last_telegram_update_id FROM telegram_state WHERE id = 1"
+        ).fetchone()
+        return None if row is None else int(row[0])
 
     # ---- positions / history / audit -----------------------------------------------------
     @staticmethod
@@ -407,8 +482,15 @@ class SQLiteStateStore:
         opened: Sequence[PositionRecord],
         closed: Sequence[ClosedTrade],
         audit: AuditRecord,
-    ) -> bool:
-        """Persist one processed bar atomically. Returns ``False`` (no-op) if already processed."""
+    ) -> CommitResult:
+        """Persist one processed bar atomically.
+
+        Returns ``CommitResult(False)`` (no-op) if the bar is already processed. Inside the
+        ``BEGIN IMMEDIATE`` write lock the operator flags are re-read; if the bar wants to open
+        a position but ``kill_switch_active`` / ``halt_latched`` / ``manual_paused`` is now set
+        (flipped concurrently while the bar was evaluated), NOTHING is written and the result
+        carries ``blocked_flag`` - the caller re-evaluates the bar with the entry blocked.
+        """
         bar = audit.bar_utc
         if account.last_processed_bar_utc is None or account.last_processed_bar_utc != bar:
             raise ValueError("account.last_processed_bar_utc must equal the audited bar")
@@ -420,7 +502,17 @@ class SQLiteStateStore:
                 raise RuntimeError("state store not initialised")
             last = row[0]
             if last is not None and parse_utc(last) >= bar:
-                return False  # idempotent: this bar (or a later one) is already committed
+                return CommitResult(False)  # idempotent: already committed
+            if opened:
+                flags = c.execute(
+                    "SELECT kill_switch_active, halt_latched, manual_paused FROM account_state "
+                    "WHERE id = 1"
+                ).fetchone()
+                for name, value in zip(
+                    ("kill_switch_active", "halt_latched", "manual_paused"), flags, strict=True
+                ):
+                    if value:
+                        return CommitResult(False, blocked_flag=name)  # nothing written
             opened_keys = {p.position_key for p in opened}
             closed_keys = {t.position.position_key for t in closed}
             for t in closed:
@@ -489,4 +581,4 @@ class SQLiteStateStore:
                     audit.news_reason, str(audit.equity_close), audit.drawdown_pct,
                 ),
             )
-        return True
+        return CommitResult(True)

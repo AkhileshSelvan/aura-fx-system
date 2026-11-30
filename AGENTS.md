@@ -162,27 +162,40 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 - **Frozen artifact** (`src/ml/model_store.py`): the exact Stage 3 recipe (`LGBM_REG`, forward-only
   monotone Platt, payoff stats) fit on isolated `gold_pullback` labels with
   `exit_time < as_of - 24h` (no `END_OF_DATA` labels), saved as `model.joblib` + `manifest.json`.
-  `load_artifact` verifies the SHA-256 **before** unpickling; prediction fails closed to
-  `meta_prob_eq = 0.0` on any missing / non-finite feature. Replays must use an artifact whose
-  `data_cutoff_utc` precedes the replay window (point-in-time; never in-sample).
+  `schema_version`, `model_id`, `data_cutoff_utc` and `feature_columns` are embedded INSIDE the
+  payload; `load_artifact` reads the file once, verifies the SHA-256 of those bytes, unpickles
+  from `BytesIO`, and requires the manifest to equal the embedded values. Prediction fails closed
+  to `meta_prob_eq = 0.0` on any missing / non-finite feature. The broker never scores a signal
+  bar `<= data_cutoff_utc` (`ARTIFACT_CUTOFF_CONFLICT`); replays use a point-in-time artifact.
 - **News guard** (`src/macro/news_guard.py`): pure and offline. Rollover `21:00–23:00` UTC and
   `±45 min` around `FOMC` / `NFP` / `CPI` / `CORE_PCE` from `config/macro_calendar_usd.json`.
-  Missing / unreadable / malformed calendar, or `now` outside `[valid_from_utc,
-  valid_through_utc]` ⇒ `is_blackout=True, reason="CALENDAR_EXPIRED_OR_MISSING"`. Extend the
-  calendar (from BLS / BEA / Fed official schedules) before `valid_through_utc`.
+  Missing calendar, or the bar time OR the live wall clock outside `[valid_from_utc,
+  valid_through_utc]` ⇒ `CALENDAR_EXPIRED_OR_MISSING`; unreadable / malformed / empty
+  (`"events": []`) ⇒ `CALENDAR_EMPTY_OR_INVALID`. Both are blackouts (they gate entries only).
+  Extend the calendar (from BLS / BEA / Fed official schedules) before `valid_through_utc`.
 - **State** (`src/execution/state.py`): stdlib SQLite, WAL, one `BEGIN IMMEDIATE` transaction per
   bar; re-processing a bar `<= last_processed_bar_utc` is a strict no-op. `open_positions.symbol`
-  is UNIQUE. `halt_latched` can only be set, never cleared by code; `commit_bar` never writes the
-  operator flags.
+  is UNIQUE. `halt_latched` can only be set, never cleared by code. `commit_bar` never writes the
+  operator flags and re-reads them under the write lock: a flag flipped mid-bar aborts the new
+  entry (`CONCURRENT_OPERATOR_BLOCK`) while exits / equity still commit. `/kill` is timestamped
+  (`kill_requested_at_utc`): flatten at the first bar open at/after it, or at the close of the
+  bar it arrived in — never retroactively.
 - **Paper broker** (`src/execution/paper_broker.py`): mirrors the certified engine (`FULL_FIXED`,
   TP 2.5R, 24 h barrier, fill at the next H1 bar's open, exit order open-gap SL → open-gap TP →
   time barrier → intrabar SL-first → TP; `daily_start` = prior UTC close mark; continuous 8 %
-  latch). Every entry goes through `TradeSignal.from_bid_ask` + `RiskFirewall.evaluate`. Gate
-  order before the firewall: `/kill`, 8 % `halt_latched`, `/pause`. A test asserts trade-for-trade
-  equality with `run_backtest`. `BrokerAdapter` (`src/execution/broker.py`) is the venue seam.
+  latch, also checked at every opening mark while a position is open). Every entry goes through
+  `TradeSignal.from_bid_ask` + `RiskFirewall.evaluate`. Gates before the firewall: `/kill`,
+  8 % `halt_latched`, `/pause`, stale catch-up (live: fill bar older than wall clock − 90 min),
+  missing artifact / EURUSD partner, artifact cutoff. Exits, stops, the 8 % latch and `/kill`
+  need ONLY the XAUUSD feed. A test asserts trade-for-trade equality with `run_backtest`.
+  `BrokerAdapter` (`src/execution/broker.py`) is the venue seam. `run-once` order: SQLite →
+  Telegram poll → artifact verify → feeds → bars → alerts. The live feed keeps only hours with
+  all four M15 bars (`:00 :15 :30 :45`).
 - **Telegram** (`src/execution/telegram_bot.py`): env-only config (`AURA_TELEGRAM_BOT_TOKEN`,
-  `AURA_TELEGRAM_CHAT_ID`, else `NullNotifier`); commands accepted ONLY from that chat id.
-  `/resume` clears `manual_paused` only — never `halt_latched` or `kill_switch_active`.
+  `AURA_TELEGRAM_CHAT_ID`, else `NullNotifier`); commands accepted ONLY in a private chat whose
+  `chat.id` AND sender `from.id` equal that id. Each command and its update offset commit in one
+  SQLite transaction (no replay after a crash). `/resume` clears `manual_paused` only — never
+  `halt_latched` or `kill_switch_active`.
 
 ## Layout
 ```

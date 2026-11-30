@@ -2,10 +2,13 @@
 
 Pure and offline: no paid API, no LLM, no network. Rules, evaluated at an injected ``now_utc``:
 
-1. **Fail closed on the calendar itself.** If the versioned JSON calendar is missing, unreadable,
-   malformed, or ``now_utc`` lies outside ``[valid_from_utc, valid_through_utc]``, the guard
-   returns ``NewsCheck(is_blackout=True, reason="CALENDAR_EXPIRED_OR_MISSING")`` - the bot never
-   trades blind through a release it does not know about.
+1. **Fail closed on the calendar itself.** A missing file, or ``now_utc`` (or the optional live
+   ``wall_clock_utc``) outside ``[valid_from_utc, valid_through_utc]``, returns
+   ``NewsCheck(is_blackout=True, reason="CALENDAR_EXPIRED_OR_MISSING")``; an unreadable,
+   malformed or EMPTY (``"events": []``) calendar returns ``"CALENDAR_EMPTY_OR_INVALID"`` - the
+   bot never trades blind through a release it does not know about. Passing the wall clock
+   stops a backlog of old bars (whose bar time is still "valid") from trading on an expired
+   calendar.
 2. **Daily rollover:** ``21:00 <= time < 23:00`` UTC is always a blackout (``ROLLOVER``).
 3. **High-impact USD events** (``FOMC``, ``NFP``, ``CPI``, ``CORE_PCE``): blackout while
    ``event - pre_minutes <= now <= event + post_minutes`` (default +/- 45 min).
@@ -24,6 +27,7 @@ from pathlib import Path
 from typing import Final
 
 __all__ = [
+    "CALENDAR_EMPTY_OR_INVALID",
     "CALENDAR_EXPIRED_OR_MISSING",
     "DEFAULT_CALENDAR_PATH",
     "HIGH_IMPACT_EVENTS",
@@ -43,6 +47,7 @@ HIGH_IMPACT_EVENTS: Final[frozenset[str]] = frozenset({"FOMC", "NFP", "CPI", "CO
 ROLLOVER_START_UTC: Final[time] = time(21, 0)
 ROLLOVER_END_UTC: Final[time] = time(23, 0)
 CALENDAR_EXPIRED_OR_MISSING: Final[str] = "CALENDAR_EXPIRED_OR_MISSING"
+CALENDAR_EMPTY_OR_INVALID: Final[str] = "CALENDAR_EMPTY_OR_INVALID"
 ROLLOVER: Final[str] = "ROLLOVER"
 CLEAR: Final[str] = "CLEAR"
 
@@ -86,8 +91,8 @@ def load_calendar(path: Path) -> _Calendar:
     if valid_through <= valid_from:
         raise ValueError("valid_through_utc must be after valid_from_utc")
     raw_events = doc.get("events")
-    if not isinstance(raw_events, list):
-        raise ValueError("events must be a list")
+    if not isinstance(raw_events, list) or not raw_events:
+        raise ValueError("events must be a non-empty list")
     events: list[MacroEvent] = []
     for k, item in enumerate(raw_events):
         if not isinstance(item, dict):
@@ -120,11 +125,15 @@ class MacroNewsGuard:
         self.pre = timedelta(minutes=pre_minutes)
         self.post = timedelta(minutes=post_minutes)
         self.load_error: str | None = None
+        self._fail_reason = CALENDAR_EXPIRED_OR_MISSING
         self._cal: _Calendar | None = None
         try:
             self._cal = load_calendar(calendar_path)
-        except Exception as exc:  # fail closed: remembered, never raised into the trade path
+        except FileNotFoundError as exc:  # fail closed: remembered, never raised
             self.load_error = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:
+            self.load_error = f"{type(exc).__name__}: {exc}"
+            self._fail_reason = CALENDAR_EMPTY_OR_INVALID
 
     @property
     def version(self) -> str | None:
@@ -138,10 +147,15 @@ class MacroNewsGuard:
     def events(self) -> Sequence[MacroEvent]:
         return () if self._cal is None else self._cal.events
 
-    def calendar_ok(self, now_utc: datetime) -> bool:
+    def calendar_ok(self, now_utc: datetime, wall_clock_utc: datetime | None = None) -> bool:
+        """Calendar loaded and covering ``now_utc`` (and ``wall_clock_utc`` when given)."""
         cal = self._cal
-        now = self._now(now_utc)
-        return cal is not None and cal.valid_from_utc <= now <= cal.valid_through_utc
+        if cal is None:
+            return False
+        stamps = [self._now(now_utc)]
+        if wall_clock_utc is not None:
+            stamps.append(self._now(wall_clock_utc))
+        return all(cal.valid_from_utc <= t <= cal.valid_through_utc for t in stamps)
 
     @staticmethod
     def _now(now_utc: datetime) -> datetime:
@@ -149,12 +163,17 @@ class MacroNewsGuard:
             raise ValueError("now_utc must be a timezone-aware datetime")
         return now_utc.astimezone(UTC)
 
-    def check(self, now_utc: datetime) -> NewsCheck:
+    def check(self, now_utc: datetime, wall_clock_utc: datetime | None = None) -> NewsCheck:
+        """Blackout verdict for an entry at ``now_utc`` (bar time), optionally also requiring
+        the live ``wall_clock_utc`` to lie inside the calendar's validity window."""
         try:
             now = self._now(now_utc)
+            ok = self.calendar_ok(now, wall_clock_utc)
         except ValueError:
             return NewsCheck(True, "INVALID_TIME")
-        if not self.calendar_ok(now):
+        if self._cal is None:
+            return NewsCheck(True, self._fail_reason)
+        if not ok:
             return NewsCheck(True, CALENDAR_EXPIRED_OR_MISSING)
         if ROLLOVER_START_UTC <= now.time() < ROLLOVER_END_UTC:
             return NewsCheck(True, ROLLOVER)

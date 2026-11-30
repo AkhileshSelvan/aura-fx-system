@@ -29,7 +29,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import (
     ROUND_HALF_EVEN,
     Context,
@@ -51,6 +51,7 @@ from src.execution.state import (
     AccountState,
     AuditRecord,
     ClosedTrade,
+    CommitResult,
     PositionRecord,
     SQLiteStateStore,
 )
@@ -106,6 +107,8 @@ class ProcessReport:
     trades_closed: int = 0
     events: list[BrokerEvent] = field(default_factory=list)
     close_marks: list[float] = field(default_factory=list)
+    concurrent_blocks: int = 0
+    entry_block_reason: str | None = None
 
     @property
     def approved(self) -> int:
@@ -123,6 +126,18 @@ class HealthReport:
     recent_trades: int
     recent_avg_r: float
     drawdown_pct: float
+
+
+@dataclass(frozen=True, slots=True)
+class _BarInputs:
+    j: int
+    idx: pd.DatetimeIndex
+    signal: np.ndarray
+    atr: np.ndarray
+    px: Mapping[str, np.ndarray]
+    feature_row: Mapping[str, float] | None
+    entry_block: str | None
+    wall_clock: pd.Timestamp | None
 
 
 @dataclass(slots=True)
@@ -146,15 +161,35 @@ class PaperBroker:
     def __init__(
         self,
         store: SQLiteStateStore,
-        predictor: MetaPredictor,
+        predictor: MetaPredictor | None,
         news_guard: NewsOracle,
         *,
         feed: BarFeed | None = None,
         commission_per_lot: float = DEFAULT_COMMISSION_PER_LOT,
         model_id: str | None = None,
+        max_entry_lag_minutes: int | None = None,
+        artifact_cutoff_utc: pd.Timestamp | None = None,
     ) -> None:
+        """``predictor=None`` => management-only mode (exits, /kill, 8 % latch; zero entries).
+
+        ``max_entry_lag_minutes``: ``None`` for historical replay (exact engine parity); live
+        ``run-once`` uses 90 so a catch-up after sleep never enters on stale bars.
+        ``artifact_cutoff_utc`` defaults to the predictor's ``data_cutoff_utc`` (if any): a
+        signal bar at or before it is never scored (``ARTIFACT_CUTOFF_CONFLICT``).
+        """
         self.store = store
         self.predictor = predictor
+        if max_entry_lag_minutes is not None and max_entry_lag_minutes <= 0:
+            raise ValueError("max_entry_lag_minutes must be positive (or None)")
+        self.max_entry_lag = (
+            None if max_entry_lag_minutes is None
+            else pd.Timedelta(minutes=max_entry_lag_minutes)
+        )
+        cutoff = artifact_cutoff_utc
+        if cutoff is None:
+            raw = getattr(predictor, "data_cutoff_utc", None)
+            cutoff = None if raw is None else pd.Timestamp(raw)
+        self.artifact_cutoff_utc = cutoff
         self.news = news_guard
         self.feed = feed
         self.model_id = model_id
@@ -292,9 +327,12 @@ class PaperBroker:
         floating = pos.direction * (px - pos.entry_price) / self.pip * self.pip_value * pos.lots
         return float(book.cash + floating)
 
-    def _mark(self, equity: float) -> None:
+    def _mark(self, equity: float, *, update_peak: bool = True) -> None:
+        """Latch the 8 % halt on ``equity``. ``update_peak=False`` checks against the existing
+        high-water mark without raising it (opening marks: keeps engine sizing parity)."""
         book = self._require_bar()
-        book.peak = max(book.peak, equity)
+        if update_peak:
+            book.peak = max(book.peak, equity)
         if not book.halted:
             eff = _d(max(book.peak, book.daily_start))
             dd = (eff - _d(equity)) / eff * 100
@@ -312,25 +350,43 @@ class PaperBroker:
     def process_bars(
         self,
         gold: pd.DataFrame,
-        partner: pd.DataFrame,
+        partner: pd.DataFrame | None,
         *,
         start_utc: pd.Timestamp | None = None,
         through_utc: pd.Timestamp | None = None,
+        wall_clock_utc: pd.Timestamp | None = None,
     ) -> ProcessReport:
-        """Process every closed bar in ``[start_utc, through_utc]`` after the last committed one."""
+        """Process every closed bar in ``[start_utc, through_utc]`` after the last committed one.
+
+        Position management (exits, ``/kill`` flattens, the 8 % latch) needs ONLY the XAUUSD
+        bars. New entries additionally need the verified model and the EURUSD partner bars; if
+        either is missing (``predictor is None`` / ``partner is None``) every candidate is
+        recorded as ``ENTRY_DEPENDENCY_UNAVAILABLE`` (fail closed) while exits keep running.
+        ``wall_clock_utc`` (live only) drives the stale-catch-up and calendar-expiry gates.
+        """
         report = ProcessReport()
         if gold.empty:
             return report
         frame = self.strategy.compute(gold)
-        feats = build_features(gold, partner, frame, self.strategy.name)
+        entry_block: str | None = None
+        feat_cols: list[str] = []
+        feat_values: np.ndarray | None = None
+        if self.predictor is None:
+            entry_block = "model artifact unavailable (missing or failed verification)"
+        elif partner is None or partner.empty:
+            entry_block = f"{self.partner} partner feed unavailable"
+        else:
+            feats = build_features(gold, partner, frame, self.strategy.name)
+            feat_cols = list(feats.columns)
+            feat_values = feats.to_numpy(dtype=np.float64)
+        report.entry_block_reason = entry_block
         idx = pd.DatetimeIndex(gold.index)
         signal = frame["signal"].to_numpy(dtype=np.int64)
         atr = frame["atr_14"].to_numpy(dtype=float)
         px = {k: gold[k].to_numpy(dtype=float) for k in (
             "bid_open", "bid_high", "bid_low", "bid_close",
             "ask_open", "ask_high", "ask_low", "ask_close")}
-        feat_cols = list(feats.columns)
-        feat_values = feats.to_numpy(dtype=np.float64)
+        wall = None if wall_clock_utc is None else pd.Timestamp(wall_clock_utc).tz_convert("UTC")
         with localcontext(_DECIMAL_CTX):
             for j in range(len(idx)):
                 ts = pd.Timestamp(idx[j])
@@ -342,38 +398,61 @@ class PaperBroker:
                 if acct.last_processed_bar_utc is not None and ts <= acct.last_processed_bar_utc:
                     report.bars_skipped_already_done += 1
                     continue
-                row = dict(zip(feat_cols, feat_values[j - 1], strict=True)) if j else {}
-                committed = self._process_bar(
-                    acct, j, idx, signal, atr, px, row, report
-                )
-                if not committed:
+                row: dict[str, float] | None = None
+                if feat_values is not None and j:
+                    row = dict(zip(feat_cols, feat_values[j - 1], strict=True))
+                ctx = _BarInputs(j, idx, signal, atr, px, row, entry_block, wall)
+                result = self._process_bar(acct, ctx, report, force_block=None)
+                if result.blocked_flag is not None:
+                    # An operator flag flipped while this bar was evaluated: redo the bar from
+                    # fresh state with the entry blocked (exits/equity still committed).
+                    report.concurrent_blocks += 1
+                    acct = self.store.load_account()
+                    result = self._process_bar(acct, ctx, report,
+                                               force_block=result.blocked_flag)
+                if not result.committed and result.blocked_flag is None:
                     report.bars_skipped_already_done += 1
         return report
 
     def run_once(self, now_utc: pd.Timestamp) -> ProcessReport:
-        """Fetch closed H1 bars (end = top of the current hour) and process the new ones."""
-        end = pd.Timestamp(now_utc).tz_convert("UTC").floor("h")
+        """Fetch closed H1 bars (end = top of the current hour) and process the new ones.
+
+        The XAUUSD feed is mandatory (it manages exits); a failing EURUSD partner feed only
+        disables new entries for this run.
+        """
+        now = pd.Timestamp(now_utc).tz_convert("UTC")
+        end = now.floor("h")
         gold = self.fetch_latest_h1_bars(self.symbol, end)
-        partner = self.fetch_latest_h1_bars(self.partner, end)
         gold = gold[gold.index <= end - H1_DELTA]
+        partner: pd.DataFrame | None
+        try:
+            partner = self.fetch_latest_h1_bars(self.partner, end)
+        except Exception:
+            partner = None
         acct = self.store.load_account()
         start = None
         if acct.last_processed_bar_utc is None and len(gold):
             start = pd.Timestamp(gold.index[-1])  # fresh store: start at the latest closed bar
-        return self.process_bars(gold, partner, start_utc=start)
+        report = self.process_bars(gold, partner, start_utc=start, wall_clock_utc=now)
+        if report.entry_block_reason is not None:
+            report.events.append(BrokerEvent(
+                "ENTRIES_DISABLED",
+                f"NEW ENTRIES DISABLED (fail-closed): {report.entry_block_reason}. Exits, "
+                "stops and /kill are still managed.",
+                end,
+            ))
+        return report
 
     def _process_bar(
         self,
         acct: AccountState,
-        j: int,
-        idx: pd.DatetimeIndex,
-        signal: np.ndarray,
-        atr: np.ndarray,
-        px: Mapping[str, np.ndarray],
-        feature_row: Mapping[str, float],
+        ctx: _BarInputs,
         report: ProcessReport,
-    ) -> bool:
-        ts = pd.Timestamp(idx[j])
+        *,
+        force_block: str | None,
+    ) -> CommitResult:
+        j, px = ctx.j, ctx.px
+        ts = pd.Timestamp(ctx.idx[j])
         self._bar = ts
         self._book = book = _Book(
             state=acct, cash=acct.equity, peak=acct.peak_equity,
@@ -383,6 +462,11 @@ class PaperBroker:
         )
         self._positions = {p.symbol: p for p in self.store.load_open_positions()}
         self._opened, self._closed, self._events = [], [], []
+        kill_at = acct.kill_requested_at_utc
+        kill_at_open = acct.kill_switch_active and (kill_at is None or ts >= kill_at)
+        kill_at_close = (
+            acct.kill_switch_active and kill_at is not None and ts < kill_at < ts + H1_DELTA
+        )
         try:
             # 0. UTC day roll.
             today = ts.date()
@@ -395,7 +479,8 @@ class PaperBroker:
                 book.last_date = today
             open_q = {"bid": px["bid_open"][j], "ask": px["ask_open"][j]}
 
-            # 1. Exits at the OPEN (certified order), then a latched /kill flattens.
+            # 1. Exits at the OPEN (certified order), then a /kill requested at or before this
+            #    bar's open flattens at the open (never retroactively at an earlier bar).
             pos = self._positions.get(self.symbol)
             if pos is not None and ts > pos.entry_time_utc:
                 d = pos.direction
@@ -408,13 +493,17 @@ class PaperBroker:
                 elif ts >= pos.vertical_exit_utc:
                     self.close_position(self.symbol, price=p, time_utc=ts, reason="TIME")
             pos = self._positions.get(self.symbol)
-            if pos is not None and acct.kill_switch_active:
+            if pos is not None and kill_at_open:
                 p = _d(open_q["bid" if pos.direction == 1 else "ask"])
                 self.close_position(self.symbol, price=p, time_utc=ts, reason="KILL_SWITCH")
 
+            # 1b. Unconditional opening-mark drawdown check (before any no-entry early exit):
+            #     a bar that breaches 8 % at the open and recovers by the close still latches.
+            if self.symbol in self._positions:
+                self._mark(self._equity(open_q), update_peak=False)
+
             # 2. Candidate from bar i = j - 1.
-            audit = self._evaluate_candidate(acct, j, idx, signal, atr, open_q, feature_row,
-                                             report)
+            audit = self._evaluate_candidate(acct, ctx, open_q, force_block)
 
             # 3. Intrabar, worst case first (also for a position filled at this bar's open).
             pos = self._positions.get(self.symbol)
@@ -429,8 +518,16 @@ class PaperBroker:
                     self.close_position(self.symbol, price=pos.broker_hard_tp, time_utc=ts,
                                         reason="TP")
 
+            # 3b. /kill that arrived during this bar: flatten at the bar close.
+            close_q = {"bid": px["bid_close"][j], "ask": px["ask_close"][j]}
+            pos = self._positions.get(self.symbol)
+            if pos is not None and kill_at_close:
+                p = _d(close_q["bid" if pos.direction == 1 else "ask"])
+                self.close_position(self.symbol, price=p, time_utc=ts + H1_DELTA,
+                                    reason="KILL_SWITCH")
+
             # 4. Close mark + continuous 8 % latch.
-            close_eq = self._equity({"bid": px["bid_close"][j], "ask": px["ask_close"][j]})
+            close_eq = self._equity(close_q)
             self._mark(close_eq)
             book.last_close = close_eq
 
@@ -449,19 +546,15 @@ class PaperBroker:
                 kill_switch_active=acct.kill_switch_active,
                 last_processed_bar_utc=ts,
                 model_id=self.model_id,
+                kill_requested_at_utc=acct.kill_requested_at_utc,
             )
-            audit = AuditRecord(
-                bar_utc=ts, symbol=self.symbol, signal_bar_utc=audit.signal_bar_utc,
-                signal=audit.signal, decision=audit.decision, reason=audit.reason,
-                meta_prob_eq=audit.meta_prob_eq, p_win=audit.p_win, pred_er=audit.pred_er,
-                is_news_blackout=audit.is_news_blackout, news_reason=audit.news_reason,
-                equity_close=_d(close_eq), drawdown_pct=new_state.drawdown_pct(),
-            )
-            # 5. One atomic commit.
-            committed = self.store.commit_bar(
+            audit = replace(audit, equity_close=_d(close_eq),
+                            drawdown_pct=new_state.drawdown_pct())
+            # 5. One atomic commit (re-checks the operator flags under the write lock).
+            result = self.store.commit_bar(
                 account=new_state, opened=self._opened, closed=self._closed, audit=audit
             )
-            if committed:
+            if result.committed:
                 report.bars_processed += 1
                 report.trades_closed += len(self._closed)
                 report.decisions[audit.decision] += 1
@@ -469,7 +562,7 @@ class PaperBroker:
                 report.close_marks.append(close_eq)
                 if audit.signal != 0:
                     report.signals += 1
-            return committed
+            return result
         finally:
             self._book, self._bar = None, None
             self._opened, self._closed, self._events = [], [], []
@@ -477,14 +570,11 @@ class PaperBroker:
     def _evaluate_candidate(
         self,
         acct: AccountState,
-        j: int,
-        idx: pd.DatetimeIndex,
-        signal: np.ndarray,
-        atr: np.ndarray,
+        ctx: _BarInputs,
         open_q: Mapping[str, float],
-        feature_row: Mapping[str, float],
-        report: ProcessReport,
+        force_block: str | None,
     ) -> AuditRecord:
+        j, idx = ctx.j, ctx.idx
         ts = pd.Timestamp(idx[j])
         zero = Decimal(0)
 
@@ -505,39 +595,55 @@ class PaperBroker:
                 equity_close=zero, drawdown_pct=0.0,
             )
 
-        if j == 0 or int(signal[j - 1]) == 0:
+        if j == 0 or int(ctx.signal[j - 1]) == 0:
             return record("NO_SIGNAL", "no strategy signal on the previous bar")
         i = j - 1
-        sig = int(signal[i])
+        sig = int(ctx.signal[i])
         sig_time = pd.Timestamp(idx[i])
         if acct.last_processed_bar_utc is None or acct.last_processed_bar_utc != sig_time:
             return record("SIGNAL_BEFORE_START", "signal bar precedes this store's first bar",
                           sig=sig, sig_time=sig_time)
-        pred = self.predictor.predict_meta_prob_eq(feature_row)
-        nc = self.news.check(ts.to_pydatetime())
-        news = (nc.is_blackout, nc.reason)
         if ts - sig_time != H1_DELTA:
             return record("NO_CONTIGUOUS_NEXT_BAR", f"gap {ts - sig_time} after the signal bar",
-                          sig=sig, sig_time=sig_time, pred=pred, news=news)
+                          sig=sig, sig_time=sig_time)
         book = self._require_bar()
         equity_open = self._equity(open_q)
         self._mark(equity_open)
-        if acct.kill_switch_active:
-            return record("KILL_SWITCH", "/kill is active: no new entries",
-                          sig=sig, sig_time=sig_time, pred=pred, news=news)
-        if book.halted:
-            return record("HALT_LATCHED", "permanent 8% drawdown latch: no new entries",
-                          sig=sig, sig_time=sig_time, pred=pred, news=news)
-        if acct.manual_paused:
-            return record("MANUAL_PAUSE", "/pause is active: no new entries",
-                          sig=sig, sig_time=sig_time, pred=pred, news=news)
+        blocked: tuple[str, str] | None = None
+        if force_block is not None:
+            blocked = ("CONCURRENT_OPERATOR_BLOCK",
+                       f"{force_block} was set while this bar was evaluated; entry aborted")
+        elif acct.kill_switch_active:
+            blocked = ("KILL_SWITCH", "/kill is active: no new entries")
+        elif book.halted:
+            blocked = ("HALT_LATCHED", "permanent 8% drawdown latch: no new entries")
+        elif acct.manual_paused:
+            blocked = ("MANUAL_PAUSE", "/pause is active: no new entries")
+        elif (self.max_entry_lag is not None and ctx.wall_clock is not None
+              and ts < ctx.wall_clock - self.max_entry_lag):
+            blocked = ("STALE_CATCHUP_BAR",
+                       f"fill bar {ts:%Y-%m-%d %H:%M}Z is older than wall clock "
+                       f"{ctx.wall_clock:%Y-%m-%d %H:%M}Z - {self.max_entry_lag}")
+        elif ctx.entry_block is not None or ctx.feature_row is None or self.predictor is None:
+            blocked = ("ENTRY_DEPENDENCY_UNAVAILABLE", ctx.entry_block or "no feature row")
+        elif self.artifact_cutoff_utc is not None and sig_time <= self.artifact_cutoff_utc:
+            blocked = ("ARTIFACT_CUTOFF_CONFLICT",
+                       f"signal bar {sig_time:%Y-%m-%d %H:%M}Z <= model data cutoff "
+                       f"{self.artifact_cutoff_utc:%Y-%m-%d %H:%M}Z (would be in-sample)")
+        if blocked is not None:
+            return record(blocked[0], blocked[1], sig=sig, sig_time=sig_time)
+        assert self.predictor is not None and ctx.feature_row is not None
+        pred = self.predictor.predict_meta_prob_eq(ctx.feature_row)
+        wall = None if ctx.wall_clock is None else ctx.wall_clock.to_pydatetime()
+        nc = self.news.check(ts.to_pydatetime(), wall)
+        news = (nc.is_blackout, nc.reason)
         try:
             trade_signal = TradeSignal.from_bid_ask(
                 symbol=self.symbol,
                 direction=sig,
                 bid=float(open_q["bid"]),
                 ask=float(open_q["ask"]),
-                atr_14=float(atr[i]),
+                atr_14=float(ctx.atr[i]),
                 pip_value_per_lot=self.pip_value_f,
                 meta_prob=pred.meta_prob_eq,
                 usd_beta=self.usd_beta,

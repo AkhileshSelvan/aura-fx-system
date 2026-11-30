@@ -24,6 +24,7 @@ internal error yields ``meta_prob_eq = 0.0`` (below every firewall floor => reje
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 from collections.abc import Iterator, Mapping
@@ -90,10 +91,11 @@ MANIFEST_KEYS: Final[tuple[str, ...]] = (
     "avg_loss_r",
     "base_win_rate",
     "sha256",
+    "schema_version",
 )
 
 
-class ArtifactIntegrityError(RuntimeError):
+class ArtifactIntegrityError(ValueError):
     """Checksum mismatch, missing file or schema violation - the artifact must not be used."""
 
 
@@ -258,10 +260,15 @@ def train_and_save_artifact(
     cols = list(feature_names(GoldTrendPullback.name))
     fitted = _fit(train, cols)
     model_id = f"{STRATEGY}_lgbm_{as_of:%Y%m%dT%H%M%SZ}"
+    data_cutoff = _iso(as_of - EMBARGO)
     out_dir = out_root / model_id
     out_dir.mkdir(parents=True, exist_ok=True)
     bundle = {
+        # Identity metadata is embedded INSIDE the checksummed payload, so a manifest edit
+        # (e.g. moving data_cutoff_utc) can never re-bind a model to another training window.
         "schema_version": SCHEMA_VERSION,
+        "model_id": model_id,
+        "data_cutoff_utc": data_cutoff,
         "model_kind": KIND.value,
         "model": fitted.model,
         "platt_a": fitted.platt.a,
@@ -271,8 +278,11 @@ def train_and_save_artifact(
         "avg_loss_r": fitted.avg_loss_r,
         "base_win_rate": fitted.base_rate,
     }
+    buf = io.BytesIO()
+    joblib.dump(bundle, buf)
+    raw_bytes = buf.getvalue()
     model_path = out_dir / MODEL_FILE
-    joblib.dump(bundle, model_path)
+    model_path.write_bytes(raw_bytes)
     import lightgbm
     import sklearn
 
@@ -281,7 +291,7 @@ def train_and_save_artifact(
         "symbol": SYMBOL,
         "strategy": STRATEGY,
         "trained_at_utc": _iso(trained_at_utc or datetime.now(UTC)),
-        "data_cutoff_utc": _iso(as_of - EMBARGO),
+        "data_cutoff_utc": data_cutoff,
         "as_of_utc": _iso(as_of),
         "train_start_utc": _iso(train_start),
         "train_sample_count": len(train),
@@ -300,7 +310,7 @@ def train_and_save_artifact(
         "schema_version": SCHEMA_VERSION,
         "lightgbm_version": lightgbm.__version__,
         "sklearn_version": sklearn.__version__,
-        "sha256": sha256_file(model_path),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
     }
     tmp = out_dir / (MANIFEST_FILE + ".tmp")
     tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -373,8 +383,15 @@ def load_artifact(artifact_dir: Path) -> ModelArtifact:
         raise ArtifactIntegrityError(f"manifest missing keys: {missing}")
     if manifest["symbol"] != SYMBOL or manifest["strategy"] != STRATEGY:
         raise ArtifactIntegrityError("artifact is not an XAUUSD gold_pullback model")
+    schema = manifest["schema_version"]
+    if isinstance(schema, bool) or schema != SCHEMA_VERSION:
+        raise ArtifactIntegrityError(
+            f"manifest schema_version {schema!r} != supported {SCHEMA_VERSION}"
+        )
+    # Single read (no TOCTOU): the exact bytes that are hashed are the bytes that are unpickled.
+    raw_bytes = model_path.read_bytes()
     expected = str(manifest["sha256"])
-    actual = sha256_file(model_path)  # BEFORE unpickling: a tampered pickle never executes
+    actual = hashlib.sha256(raw_bytes).hexdigest()  # BEFORE unpickling: tampered => never run
     if actual != expected:
         raise ArtifactIntegrityError(
             f"SHA-256 mismatch for {model_path}: {actual[:12]}.. != {expected[:12]}.."
@@ -396,13 +413,17 @@ def load_artifact(artifact_dir: Path) -> ModelArtifact:
         raise ArtifactIntegrityError("data_cutoff_utc is not a timestamp") from None
     if cutoff.tzinfo is None:
         raise ArtifactIntegrityError("data_cutoff_utc must be UTC")
-    # joblib/pickle can execute code: only reached after the SHA-256 above matched the
-    # manifest written by train_and_save_artifact (artifacts are produced locally, never fetched).
-    bundle = joblib.load(model_path)
+    # joblib/pickle can execute code: only reached after the SHA-256 of these very bytes matched
+    # the manifest written by train_and_save_artifact (artifacts are produced locally).
+    bundle = joblib.load(io.BytesIO(raw_bytes))
     if not isinstance(bundle, dict) or "model" not in bundle:
         raise ArtifactIntegrityError("model bundle has an unexpected structure")
-    if list(bundle.get("feature_columns", [])) != cols:
-        raise ArtifactIntegrityError("bundle feature order disagrees with the manifest")
+    # Embedded identity must match the manifest identically (binds manifest <-> payload).
+    for key in ("schema_version", "model_id", "data_cutoff_utc", "feature_columns"):
+        if key not in bundle:
+            raise ArtifactIntegrityError(f"payload lacks embedded {key!r} (re-train artifact)")
+        if bundle[key] != manifest[key] or type(bundle[key]) is not type(manifest[key]):
+            raise ArtifactIntegrityError(f"embedded {key} disagrees with the manifest")
     for key, value in (("avg_win_r", avg_win), ("avg_loss_r", avg_loss),
                        ("base_win_rate", base)):
         if float(bundle.get(key, math.nan)) != value:

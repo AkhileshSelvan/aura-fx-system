@@ -64,7 +64,7 @@ class MetaPredictor(Protocol):
 
 
 class NewsOracle(Protocol):
-    def check(self, now_utc: datetime) -> NewsCheck: ...
+    def check(self, now_utc: datetime, wall_clock_utc: datetime | None = None) -> NewsCheck: ...
 
 
 class BarFeed(Protocol):

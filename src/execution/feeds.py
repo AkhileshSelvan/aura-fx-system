@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Final
 
+import numpy as np
 import pandas as pd
 
 from src.data.dukascopy_loader import INSTRUMENTS, download_symbol, load_symbol, validate_bars
@@ -15,28 +17,39 @@ from src.strategy.base import H1_DELTA
 __all__ = ["DukascopyFeed", "LocalParquetFeed", "complete_h1"]
 
 
-def complete_h1(m15: pd.DataFrame, end_exclusive: pd.Timestamp) -> pd.DataFrame:
-    """Resample M15 -> H1 keeping only H1 bars that are fully closed and fully covered.
+_QUARTERS: Final[frozenset[int]] = frozenset({0, 15, 30, 45})
 
-    A bar labelled ``t`` is kept iff ``t + 1h <= end_exclusive``; the final bar is additionally
-    dropped if the feed has not yet delivered its last M15 bar (``t + 45m``), so a lagging feed
-    can never produce a truncated (look-ahead-free but wrong) H1 candle.
+
+def complete_h1(m15: pd.DataFrame, end_exclusive: pd.Timestamp) -> pd.DataFrame:
+    """Resample live M15 -> H1, keeping ONLY fully closed, fully covered hours.
+
+    A bar labelled ``t`` is kept iff ``t + 1h <= end_exclusive`` AND its M15 bars sit at exactly
+    the four quarter-hours ``{:00, :15, :30, :45}`` (4-of-4). Any incomplete hour (a lagging
+    feed, a missing ``:00`` open or a missing ``:15`` / ``:30`` bar) is dropped, so a partial
+    quote can never become a fill price or advance ``last_processed_bar_utc``. Such hours are
+    rare in the history (~0.14 % of XAUUSD hours, mostly early holiday closes).
     """
     end = pd.Timestamp(end_exclusive)
     m15 = m15[m15.index < end]
     if m15.empty:
         return m15
+    idx = pd.DatetimeIndex(m15.index)
+    if not (idx.second == 0).all() or not np.isin(idx.minute, sorted(_QUARTERS)).all():
+        raise ValueError("M15 timestamps must sit on exact quarter-hours")
+    hours = idx.floor("h")
+    minute_sets = pd.Series(idx.minute, index=hours).groupby(level=0).agg(frozenset)
+    complete = minute_sets[minute_sets.map(lambda s: s == _QUARTERS)].index
     h1 = resample_bid_ask(m15)
-    h1 = h1[h1.index <= end - H1_DELTA]
-    if len(h1):
-        last = pd.Timestamp(h1.index[-1])
-        if pd.Timestamp(m15.index[-1]) < last + pd.Timedelta(minutes=45):
-            h1 = h1.iloc[:-1]
+    h1 = h1[h1.index.isin(complete) & (h1.index <= end - H1_DELTA)]
     return h1
 
 
 class LocalParquetFeed:
-    """Cached ``data/raw/{symbol}_M15.parquet`` (offline replay / tests)."""
+    """Cached ``data/raw/{symbol}_M15.parquet`` (offline replay / tests).
+
+    Uses the exact training-time resampler (no 4-of-4 filter) so offline runs stay
+    bar-for-bar identical to the certified backtest; the live feed is the strict one.
+    """
 
     def __init__(self, raw_dir: Path) -> None:
         self.raw_dir = raw_dir

@@ -55,6 +55,8 @@ MODEL_ROOT: Final[Path] = ROOT / "data" / "models"
 PAPER_DB: Final[Path] = ROOT / "data" / "paper" / "paper_state.sqlite"
 REPLAY_DIR: Final[Path] = ROOT / "data" / "replay"
 INITIAL_EQUITY: Final[Decimal] = Decimal("10000")
+#: Live catch-up guard: never enter on a fill bar older than wall clock - 90 min.
+LIVE_MAX_ENTRY_LAG_MINUTES: Final[int] = 90
 
 
 def _ts(text: str) -> pd.Timestamp:
@@ -185,31 +187,54 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 # --------------------------------------------------------------------------------------------
 def cmd_run_once(args: argparse.Namespace) -> int:
+    """Exit-first, fail-safe hourly tick.
+
+    Order: (1) open SQLite, (2) poll Telegram (so /kill, /pause always land), (3) verify the
+    artifact - a failure only disables entries, (4) fetch bars - XAUUSD is required for
+    exits; a failing EURUSD partner only disables entries, (5) process bars, (6) alerts.
+    """
     now = pd.Timestamp(datetime.now(UTC)) if args.now is None else _ts(args.now)
     notifier: TelegramNotifier | NullNotifier = notifier_from_env()
-    art_dir = Path(args.artifact) if args.artifact else latest_artifact_dir(MODEL_ROOT)
-    if art_dir is None:
-        print("no artifact found; run `train-artifact` first")
-        return 2
-    art = load_artifact(art_dir)  # SHA-256 verified; raises on tamper
     store = SQLiteStateStore(Path(args.db))
     if not store.is_initialized():
         store.initialize(account_mode=AccountMode(args.account_mode),
-                         initial_equity=Decimal(args.equity), model_id=art.model_id)
+                         initial_equity=Decimal(args.equity))
     chat_id = notifier.chat_id if isinstance(notifier, TelegramNotifier) else ""
     handled = notifier.poll_commands(CommandController(store, chat_id), store)
 
+    art: ModelArtifact | None = None
+    try:
+        art_dir = Path(args.artifact) if args.artifact else latest_artifact_dir(MODEL_ROOT)
+        if art_dir is None:
+            raise FileNotFoundError("no artifact found; run `train-artifact`")
+        art = load_artifact(art_dir)  # single-read SHA-256 + embedded-metadata binding
+    except Exception as exc:
+        key = f"artifact_alert_{now:%Y-%m-%d}"
+        if store.kv_get(key) is None:
+            notifier.send(f"ARTIFACT UNAVAILABLE ({type(exc).__name__}: {exc}). New entries "
+                          "disabled; exits and /kill still managed.")
+            store.kv_set(key, "sent")
+
     guard = MacroNewsGuard()
-    if not guard.calendar_ok(now.to_pydatetime()):
+    if not guard.calendar_ok(now.to_pydatetime(), now.to_pydatetime()):
         key = f"calendar_alert_{now:%Y-%m-%d}"
         if store.kv_get(key) is None:
-            notifier.send("CALENDAR EXPIRED OR MISSING: every entry is blocked "
+            notifier.send("CALENDAR EXPIRED, EMPTY OR MISSING: every new entry is blocked "
                           f"(fail-closed). {guard.load_error or ''}".strip())
             store.kv_set(key, "sent")
 
     feed = LocalParquetFeed(RAW_DIR) if args.offline else DukascopyFeed(RAW_DIR, LIVE_DIR)
-    broker = PaperBroker(store, art, guard, feed=feed, model_id=art.model_id)
-    rep = broker.run_once(now)
+    broker = PaperBroker(store, art, guard, feed=feed,
+                         model_id=None if art is None else art.model_id,
+                         max_entry_lag_minutes=LIVE_MAX_ENTRY_LAG_MINUTES)
+    try:
+        rep = broker.run_once(now)
+    except Exception as exc:  # XAUUSD feed down: nothing can be managed this tick
+        notifier.send(f"XAUUSD FEED FAILED ({type(exc).__name__}: {exc}); no bar processed. "
+                      "Broker-side hard SL/TP remain the only protection until the next tick.")
+        store.close()
+        print(f"run-once {now:%Y-%m-%d %H:%M}Z | XAUUSD feed failed: {exc}")
+        return 1
     for ev in rep.events:
         notifier.send(ev.text)
     health = broker.check_health()
@@ -222,10 +247,10 @@ def cmd_run_once(args: argparse.Namespace) -> int:
     acct = store.load_account()
     store.close()
     print(f"run-once {now:%Y-%m-%d %H:%M}Z | commands {handled} | bars processed "
-          f"{rep.bars_processed} (skipped {rep.bars_skipped_already_done}) | decisions "
-          f"{dict(rep.decisions)} | events {len(rep.events)} | equity {acct.equity:.2f} | "
-          f"last bar {acct.last_processed_bar_utc} | health {'OK' if health.ok else 'WARN'} | "
-          f"telegram {'on' if notifier.enabled else 'off (dry)'}")
+          f"{rep.bars_processed} | decisions {dict(rep.decisions)} | events {len(rep.events)} | "
+          f"entries {'DISABLED: ' + rep.entry_block_reason if rep.entry_block_reason else 'ok'}"
+          f" | equity {acct.equity:.2f} | last bar {acct.last_processed_bar_utc} | health "
+          f"{'OK' if health.ok else 'WARN'} | telegram {'on' if notifier.enabled else 'off (dry)'}")
     return 0
 
 
