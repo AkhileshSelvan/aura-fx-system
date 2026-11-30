@@ -158,6 +158,32 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 - Every new guardrail ships with unit tests in `tests/`; `pytest -v` must be 100 % green before merge.
 - Never weaken a test to make it pass; fix the code.
 
+## Stage 4: operational paper daemon (`src/macro/`, `src/execution/`)
+- **Frozen artifact** (`src/ml/model_store.py`): the exact Stage 3 recipe (`LGBM_REG`, forward-only
+  monotone Platt, payoff stats) fit on isolated `gold_pullback` labels with
+  `exit_time < as_of - 24h` (no `END_OF_DATA` labels), saved as `model.joblib` + `manifest.json`.
+  `load_artifact` verifies the SHA-256 **before** unpickling; prediction fails closed to
+  `meta_prob_eq = 0.0` on any missing / non-finite feature. Replays must use an artifact whose
+  `data_cutoff_utc` precedes the replay window (point-in-time; never in-sample).
+- **News guard** (`src/macro/news_guard.py`): pure and offline. Rollover `21:00–23:00` UTC and
+  `±45 min` around `FOMC` / `NFP` / `CPI` / `CORE_PCE` from `config/macro_calendar_usd.json`.
+  Missing / unreadable / malformed calendar, or `now` outside `[valid_from_utc,
+  valid_through_utc]` ⇒ `is_blackout=True, reason="CALENDAR_EXPIRED_OR_MISSING"`. Extend the
+  calendar (from BLS / BEA / Fed official schedules) before `valid_through_utc`.
+- **State** (`src/execution/state.py`): stdlib SQLite, WAL, one `BEGIN IMMEDIATE` transaction per
+  bar; re-processing a bar `<= last_processed_bar_utc` is a strict no-op. `open_positions.symbol`
+  is UNIQUE. `halt_latched` can only be set, never cleared by code; `commit_bar` never writes the
+  operator flags.
+- **Paper broker** (`src/execution/paper_broker.py`): mirrors the certified engine (`FULL_FIXED`,
+  TP 2.5R, 24 h barrier, fill at the next H1 bar's open, exit order open-gap SL → open-gap TP →
+  time barrier → intrabar SL-first → TP; `daily_start` = prior UTC close mark; continuous 8 %
+  latch). Every entry goes through `TradeSignal.from_bid_ask` + `RiskFirewall.evaluate`. Gate
+  order before the firewall: `/kill`, 8 % `halt_latched`, `/pause`. A test asserts trade-for-trade
+  equality with `run_backtest`. `BrokerAdapter` (`src/execution/broker.py`) is the venue seam.
+- **Telegram** (`src/execution/telegram_bot.py`): env-only config (`AURA_TELEGRAM_BOT_TOKEN`,
+  `AURA_TELEGRAM_CHAT_ID`, else `NullNotifier`); commands accepted ONLY from that chat id.
+  `/resume` clears `manual_paused` only — never `halt_latched` or `kill_switch_active`.
+
 ## Layout
 ```
 src/
@@ -165,12 +191,15 @@ src/
   data/              # market data ingestion (no look-ahead); Dukascopy Bid+Ask M15 loader
   strategy/          # setup detection (symbolic, strictly causal: bars <= t, act at t+1 open)
   backtest/          # zero-leakage Bid/Ask engine; every entry goes through RiskFirewall
-  ml/                # meta-labelling models -> meta_prob only
-  execution/         # broker adapters (must honour RiskDecision.ticket verbatim)
-  macro/             # macro / news calendar -> is_news_blackout
+  ml/                # meta-labelling models -> meta_prob only; model_store.py = frozen artifact
+  execution/         # broker.py (BrokerAdapter protocol), paper_broker.py, state.py (SQLite),
+                     # telegram_bot.py, feeds.py (closed-H1 bar feeds); honour tickets verbatim
+  macro/             # news_guard.py: deterministic calendar/rollover -> is_news_blackout
+config/              # macro_calendar_usd.json (versioned, valid_through_utc)
 tests/
-scripts/             # entry points, e.g. run_stage2_baseline.py
-data/                # git-ignored caches: raw/ (Parquet bars), backtests/ (trade logs)
+scripts/             # entry points: run_stage2_baseline.py, ..., run_paper_daemon.py
+data/                # git-ignored: raw/, backtests/, models/ (artifacts), paper/ (live SQLite),
+                     # replay/ (scratch replay DBs), live/ (fresh Dukascopy window)
 ```
 
 ## Commands
@@ -178,5 +207,8 @@ data/                # git-ignored caches: raw/ (Parquet bars), backtests/ (trad
 /opt/homebrew/bin/python3.12 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 .venv/bin/pytest -v
+.venv/bin/python scripts/run_paper_daemon.py train-artifact     # frozen XAUUSD artifact
+.venv/bin/python scripts/run_paper_daemon.py replay --days 90   # SQLite PaperBroker replay
+.venv/bin/python scripts/run_paper_daemon.py run-once           # launchd hourly (e.g. :05)
 ```
 `lightgbm` on Apple Silicon needs Homebrew `libomp` (keg-only at `/opt/homebrew/opt/libomp`).

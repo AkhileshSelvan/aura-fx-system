@@ -1,0 +1,263 @@
+{
+  "version": "2026.11.30-1",
+  "currency": "USD",
+  "description": "High-impact USD events for the deterministic news guard. Times are UTC (converted from 08:30 ET / 14:00 ET with US DST). FOMC entries are the statement time on the final meeting day; the 2027-10-27 strategy meeting is kept (fail-safe). Dates are tentative per the issuing agency and must be re-checked before each extension.",
+  "sources": [
+    "https://www.bls.gov/schedule/news_release/empSit.htm",
+    "https://www.bls.gov/schedule/news_release/cpi.htm",
+    "https://www.bea.gov/news/schedule/full",
+    "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  ],
+  "valid_from_utc": "2026-08-01T00:00:00Z",
+  "valid_through_utc": "2027-12-31T23:59:59Z",
+  "events": [
+    {
+      "event": "NFP",
+      "time_utc": "2026-08-07T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2026-08-12T12:30:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2026-08-26T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2026-09-04T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2026-09-11T12:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2026-09-16T18:00:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2026-09-30T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2026-10-02T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2026-10-14T12:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2026-10-28T18:00:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2026-10-29T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2026-11-06T13:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2026-11-10T13:30:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2026-11-25T13:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2026-12-04T13:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2026-12-09T19:00:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2026-12-10T13:30:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2026-12-23T13:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-01-08T13:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-01-13T13:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2027-01-27T19:00:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-01-28T13:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-02-05T13:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-02-11T13:30:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-02-25T13:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-03-05T13:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-03-10T13:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2027-03-17T18:00:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-03-31T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-04-02T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-04-13T12:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2027-04-28T18:00:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-04-29T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-05-07T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-05-12T12:30:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-05-27T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-06-04T12:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2027-06-09T18:00:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-06-10T12:30:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-06-25T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-07-02T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-07-14T12:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2027-07-28T18:00:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-07-29T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-08-06T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-08-11T12:30:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-08-25T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-09-03T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-09-14T12:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2027-09-15T18:00:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-09-30T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-10-08T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-10-14T12:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2027-10-27T18:00:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-10-28T12:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-11-05T12:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-11-10T13:30:00Z"
+    },
+    {
+      "event": "FOMC",
+      "time_utc": "2027-11-17T19:00:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-11-24T13:30:00Z"
+    },
+    {
+      "event": "NFP",
+      "time_utc": "2027-12-03T13:30:00Z"
+    },
+    {
+      "event": "CPI",
+      "time_utc": "2027-12-10T13:30:00Z"
+    },
+    {
+      "event": "CORE_PCE",
+      "time_utc": "2027-12-22T13:30:00Z"
+    }
+  ]
+}
