@@ -40,6 +40,11 @@ Exit engines:
   same closed-bar Chandelier trail as ``TRAILING_3PHASE`` (+1.5R activation, ``2.0 * ATR``,
   forward-only ratchet), the 6R TP safety cap and the once-only extended time barrier.
 
+Per-bar ML confidence (Stage 3): if the strategy frame carries an optional ``meta_prob`` column,
+each candidate's ``TradeSignal.meta_prob`` is read from its signal bar instead of the constant
+``BacktestConfig.meta_prob``. A missing / non-finite value fails closed to ``0.0`` (below every
+firewall floor => rejected). The firewall alone decides the floor, scaling and every guardrail.
+
 Bar period: ``BacktestConfig.bar_minutes`` (15 = M15, 60 = H1) defines the "very next bar"
 contiguity check. ``vertical_exit_minutes`` / ``tp_r_multiple`` optionally override the
 firewall's ``RiskConfig`` - which still validates them against its own hard limits.
@@ -375,6 +380,12 @@ class _Engine:
         self.signal = strategy_frame["signal"].to_numpy(dtype=np.int64)
         self.feat_cols = [c for c in strategy_frame.columns if c.startswith("feat_")]
         self.feats = strategy_frame[self.feat_cols].to_numpy(dtype=float)
+        #: Optional per-bar ML confidence (``None`` => the constant ``cfg.meta_prob``).
+        self.meta: np.ndarray | None = (
+            strategy_frame["meta_prob"].to_numpy(dtype=float)
+            if "meta_prob" in strategy_frame.columns
+            else None
+        )
 
         self.cash = _dec(cfg.initial_equity)
         self.offset = _ZERO  # P&L carried from earlier (pre-demotion) segments
@@ -583,6 +594,10 @@ class _Engine:
             consecutive_losses=self.consecutive_losses,
             open_positions=positions,
         )
+        meta_prob = self.cfg.meta_prob
+        if self.meta is not None:
+            raw = float(self.meta[i])
+            meta_prob = raw if math.isfinite(raw) else 0.0  # no prediction => fail closed
         try:
             signal = TradeSignal.from_bid_ask(
                 symbol=self.cfg.symbol,
@@ -591,7 +606,7 @@ class _Engine:
                 ask=float(self.ao[j]),
                 atr_14=float(self.atr[i]),
                 pip_value_per_lot=self.pip_value_f,
-                meta_prob=self.cfg.meta_prob,
+                meta_prob=meta_prob,
                 usd_beta=self.usd_beta,
                 is_news_blackout=False,  # rollover handled by session rules; no news feed yet
                 price_decimals=self.spec.price_decimals,
