@@ -1,3 +1,4 @@
+# Python / tooling
 .venv/
 __pycache__/
 *.py[cod]
@@ -8,4 +9,17 @@ __pycache__/
 build/
 dist/
 .DS_Store
+
+# Market data, model artifacts, state and replay databases (never committed)
 /data/
+*.parquet
+*.joblib
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.db
+*.db-*
+
+# Secrets (Telegram token / chat id live in the environment only)
+.env
+.env.*
