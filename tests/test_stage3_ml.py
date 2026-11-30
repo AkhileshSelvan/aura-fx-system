@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import itertools
 from decimal import Decimal
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from src.backtest.engine import BacktestConfig, ExitMode, run_backtest
+from src.data.resample import VAULT_START, load_bars_before
 from src.ml.evaluator import gated_frame, threshold_diagnostics
 from src.ml.features import (
     VAULT_CUTOFF,
@@ -549,3 +551,25 @@ def test_monte_carlo_degraded_edge_stress() -> None:
     assert stressed.median_max_dd_pct > base.median_max_dd_pct == 0.0
     again = run_monte_carlo(r, stress_shift_r=-0.15, n_sims=300)
     np.testing.assert_array_equal(stressed.final_equity, again.final_equity)
+
+
+# --------------------------------------------------------------------------------------------
+# 6. Vault lock on the loader
+# --------------------------------------------------------------------------------------------
+def test_loader_rejects_vault_reads_unless_explicitly_opted_in(tmp_path: Path) -> None:
+    idx = pd.date_range("2024-12-31 22:00", "2025-01-01 02:00", freq="15min", tz=UTC,
+                        name="timestamp")
+    pd.DataFrame({"bid_open": np.arange(len(idx), dtype=float)}, index=idx).to_parquet(
+        tmp_path / "XAUUSD_M15.parquet"
+    )
+    sealed = pd.Timestamp("2025-01-01 02:00", tz=UTC)
+    for cutoff in (sealed, pd.Timestamp("2026-11-30", tz=UTC)):
+        with pytest.raises(PermissionError, match="VAULT LOCKED"):
+            load_bars_before("XAUUSD", cutoff, raw_dir=tmp_path)
+    with pytest.raises(PermissionError):  # an opt-in below the requested cutoff is not enough
+        load_bars_before("XAUUSD", sealed, raw_dir=tmp_path,
+                         allow_vault_through_utc=pd.Timestamp("2025-01-01 01:00", tz=UTC))
+    locked = load_bars_before("XAUUSD", VAULT_START, raw_dir=tmp_path)
+    assert len(locked) == 8 and locked.index.max() < VAULT_START  # default stays < 2025
+    opened = load_bars_before("XAUUSD", sealed, raw_dir=tmp_path, allow_vault_through_utc=sealed)
+    assert len(opened) == len(idx) - 1 and opened.index.max() < sealed

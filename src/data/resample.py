@@ -9,7 +9,8 @@
 * Empty periods (weekends, holidays, data gaps) are dropped - never forward-filled.
 * :func:`load_bars_before` reads the cached M15 Parquet with a row filter
   ``timestamp < end_exclusive`` pushed into the reader, so sealed (out-of-sample) rows are never
-  materialised in memory. No network access happens here.
+  materialised in memory. No network access happens here. The cutoff may not pass 2025-01-01
+  (the sealed Vault) unless the caller explicitly opts in with ``allow_vault_through_utc``.
 """
 
 from __future__ import annotations
@@ -20,9 +21,18 @@ from typing import Final
 import numpy as np
 import pandas as pd
 
-__all__ = ["H1_RULE", "OHLC_AGG", "load_bars_before", "resample_bid_ask", "validate_resampled"]
+__all__ = [
+    "H1_RULE",
+    "OHLC_AGG",
+    "VAULT_START",
+    "load_bars_before",
+    "resample_bid_ask",
+    "validate_resampled",
+]
 
 H1_RULE: Final[str] = "1h"
+#: Start of the sealed out-of-sample Vault. Loads reaching past it require an explicit opt-in.
+VAULT_START: Final[pd.Timestamp] = pd.Timestamp("2025-01-01 00:00:00+00:00")
 _OHLC: Final[tuple[str, ...]] = ("open", "high", "low", "close")
 OHLC_AGG: Final[dict[str, str]] = {
     **{f"{side}_{p}": fn for side in ("bid", "ask")
@@ -33,15 +43,35 @@ _OUT_COLUMNS: Final[tuple[str, ...]] = (*OHLC_AGG, "spread")
 
 
 def load_bars_before(
-    symbol: str, end_exclusive: pd.Timestamp, raw_dir: Path = Path("data/raw")
+    symbol: str,
+    end_exclusive: pd.Timestamp,
+    raw_dir: Path = Path("data/raw"),
+    *,
+    allow_vault_through_utc: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Read ``{symbol}_M15.parquet`` keeping only rows with ``timestamp < end_exclusive``.
 
     The predicate is pushed down to the Parquet reader, and re-checked afterwards.
+
+    Vault lock: by default ``end_exclusive`` may not exceed :data:`VAULT_START`
+    (2025-01-01 UTC), so no sealed row can be read. Only the one-shot Vault exam opts in, by
+    passing ``allow_vault_through_utc`` (an exclusive UTC bound that ``end_exclusive`` must not
+    exceed).
     """
     cutoff = pd.Timestamp(end_exclusive)
     if cutoff.tzinfo is None:
         raise ValueError("end_exclusive must be timezone-aware (UTC)")
+    limit = VAULT_START
+    if allow_vault_through_utc is not None:
+        opt_in = pd.Timestamp(allow_vault_through_utc)
+        if opt_in.tzinfo is None:
+            raise ValueError("allow_vault_through_utc must be timezone-aware (UTC)")
+        limit = max(limit, opt_in)
+    if cutoff > limit:
+        raise PermissionError(
+            f"VAULT LOCKED: end_exclusive {cutoff} > {limit}; reading 2025+ data requires an "
+            "explicit allow_vault_through_utc opt-in (Vault exam only)"
+        )
     frame = pd.read_parquet(
         raw_dir / f"{symbol}_M15.parquet",
         filters=[("timestamp", "<", cutoff.tz_convert("UTC").to_pydatetime())],
