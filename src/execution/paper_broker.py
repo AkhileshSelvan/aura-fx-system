@@ -103,6 +103,7 @@ VERTICAL_EXIT_MINUTES: Final[int] = 1440  # frozen Stage 3 H1 time barrier
 DRIFT_LOOKBACK: Final[int] = 10
 DRIFT_MIN_AVG_R: Final[float] = -0.35
 DRIFT_MAX_DD_PCT: Final[float] = 5.0
+_MAX_BAR_ATTEMPTS: Final[int] = 3
 _DECIMAL_CTX: Final[Context] = Context(
     prec=28, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation, DivisionByZero, Overflow]
 )
@@ -487,14 +488,22 @@ class PaperBroker:
                     row = None
                 ctx = _BarInputs(j, idx, signal, atr, px, row, entry_block, wall, shadow_row)
                 result = self._process_bar(acct, ctx, report, force_block=None)
-                if result.blocked_flag is not None:
-                    # An operator flag flipped while this bar was evaluated: redo the bar from
-                    # fresh state with the entry blocked (exits/equity still committed).
+                attempts = 1
+                while result.blocked_flag is not None and attempts < _MAX_BAR_ATTEMPTS:
+                    # An operator flag / /kill / champion changed while this bar was evaluated:
+                    # nothing was written. Redo the bar from fresh state with any entry blocked
+                    # (a concurrent /kill now flattens on this exact bar).
                     report.concurrent_blocks += 1
                     acct = self.store.load_account()
                     result = self._process_bar(acct, ctx, report,
                                                force_block=result.blocked_flag)
-                if not result.committed and result.blocked_flag is None:
+                    attempts += 1
+                if result.blocked_flag is not None:
+                    # Still contended: stop here (never skip an uncommitted bar); the next
+                    # run resumes from the last committed bar.
+                    report.concurrent_blocks += 1
+                    break
+                if not result.committed:
                     report.bars_skipped_already_done += 1
         return report
 
@@ -661,7 +670,7 @@ class PaperBroker:
             # 7. One atomic commit (re-checks the operator flags under the write lock).
             result = self.store.commit_bar(
                 account=new_state, opened=self._opened, closed=self._closed, audit=audit,
-                shadow=shadow_rows,
+                shadow=shadow_rows, expected_model_id=self.model_id,
             )
             if result.committed:
                 report.bars_processed += 1
@@ -725,7 +734,11 @@ class PaperBroker:
         equity_open = self._equity(open_q)
         self._mark(equity_open)
         blocked: tuple[str, str] | None = None
-        if force_block is not None:
+        if force_block == "CONCURRENT_MODEL_CHANGE":
+            blocked = ("CONCURRENT_MODEL_CHANGE",
+                       f"the registry CHAMPION changed while this bar was scored by "
+                       f"{self.model_id}; entry aborted (no stale-model trade)")
+        elif force_block is not None:
             blocked = ("CONCURRENT_OPERATOR_BLOCK",
                        f"{force_block} was set while this bar was evaluated; entry aborted")
         elif acct.kill_switch_active:

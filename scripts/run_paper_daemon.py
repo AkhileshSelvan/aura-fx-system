@@ -29,10 +29,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import itertools
 import math
 import shutil
+import signal
 import sys
+import threading
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -63,10 +67,14 @@ from src.macro.news_guard import (  # noqa: E402
     NewsCheck,
 )
 from src.ml.challenger import (  # noqa: E402
+    DEFAULT_EVAL_DAYS,
+    HARD_MIN_CHALLENGER_TRADES,
+    HARD_MIN_EVAL_SIGNALS,
     CycleResult,
     ModelScore,
     PromotionConfig,
     format_scorecard,
+    load_training_bars,
     run_challenger_cycle,
 )
 from src.ml.model_store import (  # noqa: E402
@@ -76,7 +84,7 @@ from src.ml.model_store import (  # noqa: E402
     load_h1_until,
     train_and_save_artifact,
 )
-from src.ml.registry import ModelRegistry, RegistryError  # noqa: E402
+from src.ml.registry import ModelRegistry, RegistryError, verify_artifact  # noqa: E402
 from src.risk.firewall import AccountMode  # noqa: E402
 from src.strategy.base import H1_DELTA  # noqa: E402
 
@@ -89,6 +97,7 @@ CHALLENGER_ROOT: Final[Path] = MODEL_ROOT / "challengers"
 SIM_DIR: Final[Path] = REPLAY_DIR / "self_improve"
 RETRAIN_EVERY_DAYS: Final[int] = 90
 DRIFT_RETRAIN_MIN_GAP: Final[pd.Timedelta] = pd.Timedelta(hours=24)
+RETRAIN_TIMEOUT_SECONDS: Final[float] = 120.0
 INITIAL_EQUITY: Final[Decimal] = Decimal("10000")
 #: Live catch-up guard: never enter on a fill bar older than wall clock - 90 min.
 LIVE_MAX_ENTRY_LAG_MINUTES: Final[int] = 90
@@ -293,7 +302,9 @@ def cmd_run_once(args: argparse.Namespace) -> int:
             store.kv_set(key, "sent")
     cycle = None
     if art is not None and not args.no_auto_retrain:
-        cycle = _maybe_auto_retrain(store, feed, now, notifier, args.retrain_every_days)
+        # Fully isolated + time-boxed: bars, exits and /kill are already committed above.
+        cycle = _maybe_auto_retrain(store, feed, now, notifier, args.retrain_every_days,
+                                    args.retrain_timeout_seconds)
     acct = store.load_account()
     store.close()
     if cycle is not None:
@@ -309,11 +320,69 @@ def cmd_run_once(args: argparse.Namespace) -> int:
     return 0
 
 
+class RetrainTimeoutError(Exception):
+    """The auto-retrain cycle exceeded its wall-clock budget (``RETRAIN_TIMEOUT``)."""
+
+
+@contextlib.contextmanager
+def _deadline(seconds: float) -> Iterator[None]:
+    """Raise :class:`RetrainTimeoutError` after ``seconds`` of wall-clock time (POSIX main thread).
+
+    SQLite work interrupted by it rolls back (``BEGIN IMMEDIATE`` blocks re-raise after
+    ``ROLLBACK``); a dry/temp artifact directory is cleaned by its context manager.
+    """
+    usable = (seconds > 0 and hasattr(signal, "SIGALRM")
+              and threading.current_thread() is threading.main_thread())
+    if not usable:
+        yield
+        return
+
+    def _fire(signum: int, frame: object) -> None:
+        raise RetrainTimeoutError(f"auto-retrain exceeded {seconds:.0f}s")
+
+    previous = signal.signal(signal.SIGALRM, _fire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _safe_send(notifier: TelegramNotifier | NullNotifier, text: str) -> None:
+    with contextlib.suppress(Exception):
+        notifier.send(text[:3900])
+
+
 def _maybe_auto_retrain(
     store: SQLiteStateStore, feed: BarFeed, now: pd.Timestamp,
     notifier: TelegramNotifier | NullNotifier, every_days: int,
+    timeout_s: float = RETRAIN_TIMEOUT_SECONDS,
 ) -> CycleResult | None:
-    """Scheduled (every ``every_days``) or drift-triggered (<= once / 24 h) Challenger cycle."""
+    """Scheduled (every ``every_days``) or drift-triggered (<= once / 24 h) Challenger cycle.
+
+    EVERYTHING here - the due check, the attempt marker, training, promotion and alerts - is
+    isolated: any exception (disk full, I/O, a bad bar) or the ``timeout_s`` wall-clock budget
+    is caught, logged (``RETRAIN_FAILED`` / ``RETRAIN_TIMEOUT``) and swallowed, so ``run-once``
+    always returns normally and the next hourly tick is never blocked.
+    """
+    try:
+        with _deadline(timeout_s):
+            return _auto_retrain_body(store, feed, now, notifier, every_days)
+    except RetrainTimeoutError as exc:
+        print(f"RETRAIN_TIMEOUT: {exc}; the next tick proceeds normally")
+        _safe_send(notifier, f"RETRAIN_TIMEOUT: {exc}. Trading state unaffected.")
+    except Exception as exc:
+        print(f"RETRAIN_FAILED: {type(exc).__name__}: {exc}")
+        _safe_send(notifier, f"CHALLENGER CYCLE FAILED: {type(exc).__name__}: {exc}. "
+                             "Trading state unaffected.")
+    return None
+
+
+def _auto_retrain_body(
+    store: SQLiteStateStore, feed: BarFeed, now: pd.Timestamp,
+    notifier: TelegramNotifier | NullNotifier, every_days: int,
+) -> CycleResult | None:
     registry = ModelRegistry(store)
     champ = registry.champion()
     if champ is None:
@@ -329,18 +398,14 @@ def _maybe_auto_retrain(
         due = f"CADENCE_{every_days}D"
     if due is None:
         return None
+    # Attempt marker FIRST: a failing / timed-out cycle is not retried every hour.
+    store.kv_set("last_challenger_cycle_utc", iso_utc(now))
     as_of = now.floor("h")
-    try:
-        gold = feed.fetch_h1("XAUUSD", as_of)
-        eur = feed.fetch_h1("EURUSD", as_of)
-        res = run_challenger_cycle(store, gold, eur, as_of_utc=as_of,
-                                   challenger_root=CHALLENGER_ROOT, now_utc=now)
-    except Exception as exc:  # retraining must never break the trading tick
-        notifier.send(f"CHALLENGER CYCLE ({due}) FAILED: {type(exc).__name__}: {exc}")
-        return None
-    finally:
-        store.kv_set("last_challenger_cycle_utc", iso_utc(now))
-    notifier.send(f"CHALLENGER CYCLE ({due}): {res.decision}\n{format_scorecard(res)}"[:3900])
+    gold = feed.fetch_h1("XAUUSD", as_of)  # complete-hour bars (4-of-4), like training
+    eur = feed.fetch_h1("EURUSD", as_of)
+    res = run_challenger_cycle(store, gold, eur, as_of_utc=as_of,
+                               challenger_root=CHALLENGER_ROOT, now_utc=now)
+    _safe_send(notifier, f"CHALLENGER CYCLE ({due}): {res.decision}\n{format_scorecard(res)}")
     return res
 
 
@@ -396,32 +461,53 @@ def cmd_shadow_status(args: argparse.Namespace) -> int:
 
 
 def cmd_check_retrain(args: argparse.Namespace) -> int:
-    store = _open_store(Path(args.db))
-    if store is None:
+    """One cycle. ``--dry-run`` opens SQLite READ-ONLY and trains in a temp dir: zero writes."""
+    db = Path(args.db)
+    if not db.is_file():
+        print(f"no state DB at {db} (run `run-once` first)")
         return 1
+    store = SQLiteStateStore(db, read_only=args.dry_run)
     reg = ModelRegistry(store)
-    if reg.is_empty():
-        if not args.artifact:
-            print("registry empty: pass --artifact to register the initial CHAMPION")
-            store.close()
-            return 1
-        reg.register_initial_champion(Path(args.artifact))
-    as_of = _ts(args.as_of) if args.as_of else _local_end()
-    gold = load_h1_until("XAUUSD", as_of, RAW_DIR)
-    eur = load_h1_until("EURUSD", as_of, RAW_DIR)
-    cfg = PromotionConfig(eval_days=args.eval_days, min_eval_signals=args.min_eval_signals,
-                          min_challenger_trades=args.min_challenger_trades)
+    baseline = None
     try:
+        if reg.is_empty():
+            if not args.artifact:
+                print("registry empty: pass --artifact (initial CHAMPION / dry-run baseline)")
+                return 1
+            if args.dry_run:  # verified in memory only: nothing is registered
+                baseline = verify_artifact(Path(args.artifact))
+            else:
+                reg.register_initial_champion(Path(args.artifact))
+        as_of = _ts(args.as_of) if args.as_of else _local_end()
+        gold, eur = load_training_bars(RAW_DIR, as_of)
+        cfg = PromotionConfig(eval_days=args.eval_days, min_eval_signals=args.min_eval_signals,
+                              min_challenger_trades=args.min_challenger_trades)
         res = run_challenger_cycle(store, gold, eur, as_of_utc=as_of,
                                    challenger_root=CHALLENGER_ROOT, config=cfg,
-                                   dry_run=args.dry_run)
+                                   dry_run=args.dry_run, baseline_champion=baseline)
     except RegistryError as exc:
         print(f"check-retrain refused (fail-closed): {exc}")
-        store.close()
         return 2
-    store.close()
+    finally:
+        store.close()
     print(format_scorecard(res))
     return 0
+
+
+def _int_at_least(floor: int, name: str) -> Callable[[str], int]:
+    """argparse type: an int that may only tighten the hard contract floor."""
+
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{name} must be an integer") from None
+        if value < floor:
+            raise argparse.ArgumentTypeError(
+                f"{name}={value} is below the hard floor {floor} (may only be tightened)")
+        return value
+
+    return parse
 
 
 # --------------------------------------------------------------------------------------------
@@ -466,8 +552,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
         assert out.resolve().is_relative_to(REPLAY_DIR.resolve())
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    gold_all = load_h1_until("XAUUSD", end, RAW_DIR)
-    eur_all = load_h1_until("EURUSD", end, RAW_DIR)
+    gold_all, eur_all = load_training_bars(RAW_DIR, end)  # complete-hour bars (4-of-4)
 
     # 1. pre-2025 Champion (point-in-time: labels exit < start - 24h)
     champ_dir = train_and_save_artifact(
@@ -614,6 +699,8 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument("--retrain-every-days", type=int, default=RETRAIN_EVERY_DAYS)
     o.add_argument("--no-auto-retrain", action="store_true",
                    help="never run a scheduled / drift-triggered Challenger cycle")
+    o.add_argument("--retrain-timeout-seconds", type=float, default=RETRAIN_TIMEOUT_SECONDS,
+                   help="wall-clock budget of an auto-retrain cycle (RETRAIN_TIMEOUT)")
     o.set_defaults(fn=cmd_run_once)
     st = sub.add_parser("shadow-status", help="champion, drift shield, shadow counts, audit")
     st.add_argument("--db", default=str(PAPER_DB))
@@ -622,19 +709,25 @@ def main(argv: list[str] | None = None) -> int:
     cr = sub.add_parser("check-retrain", help="one Champion-vs-Challenger cycle + scorecard")
     cr.add_argument("--db", default=str(PAPER_DB))
     cr.add_argument("--as-of", default=None, help="UTC as-of (default: end of local data)")
-    cr.add_argument("--eval-days", type=int, default=90)
-    cr.add_argument("--min-eval-signals", type=int, default=20)
-    cr.add_argument("--min-challenger-trades", type=int, default=5)
-    cr.add_argument("--dry-run", action="store_true", help="score only; write no registry row")
-    cr.add_argument("--artifact", default=None, help="initial champion if the registry is empty")
+    cr.add_argument("--eval-days", type=int, default=DEFAULT_EVAL_DAYS)
+    cr.add_argument("--min-eval-signals", default=HARD_MIN_EVAL_SIGNALS,
+                    type=_int_at_least(HARD_MIN_EVAL_SIGNALS, "--min-eval-signals"))
+    cr.add_argument("--min-challenger-trades", default=HARD_MIN_CHALLENGER_TRADES,
+                    type=_int_at_least(HARD_MIN_CHALLENGER_TRADES, "--min-challenger-trades"))
+    cr.add_argument("--dry-run", action="store_true",
+                    help="read-only SQLite + temp-dir training: zero side effects")
+    cr.add_argument("--artifact", default=None,
+                    help="initial champion if the registry is empty (dry run: in-memory only)")
     cr.set_defaults(fn=cmd_check_retrain)
     sm = sub.add_parser("simulate-self-improve", help="multi-quarter offline self-improve demo")
     sm.add_argument("--start", default="2025-01-01T00:00Z")
     sm.add_argument("--end", default=None, help="exclusive end (default: end of local data)")
     sm.add_argument("--months", type=int, default=3)
-    sm.add_argument("--eval-days", type=int, default=90)
-    sm.add_argument("--min-eval-signals", type=int, default=20)
-    sm.add_argument("--min-challenger-trades", type=int, default=5)
+    sm.add_argument("--eval-days", type=int, default=DEFAULT_EVAL_DAYS)
+    sm.add_argument("--min-eval-signals", default=HARD_MIN_EVAL_SIGNALS,
+                    type=_int_at_least(HARD_MIN_EVAL_SIGNALS, "--min-eval-signals"))
+    sm.add_argument("--min-challenger-trades", default=HARD_MIN_CHALLENGER_TRADES,
+                    type=_int_at_least(HARD_MIN_CHALLENGER_TRADES, "--min-challenger-trades"))
     sm.set_defaults(fn=cmd_simulate)
     args = ap.parse_args(argv)
     return int(args.fn(args))

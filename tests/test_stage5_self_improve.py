@@ -6,28 +6,36 @@ a fake Telegram transport. Nothing here touches the network or the real ``data/`
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import json
 import math
 import shutil
 import sqlite3
+import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import ModuleType
 from typing import Any, cast
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
 
 import src.ml.challenger as challenger_mod
 from src.backtest.engine import BacktestConfig, ExitMode, run_backtest
+from src.execution.feeds import complete_h1
 from src.execution.paper_broker import PaperBroker, evaluate_drift
 from src.execution.shadow_tracker import ShadowTracker
 from src.execution.state import (
     AccountState,
     AuditRecord,
+    CommitResult,
     PositionRecord,
     ShadowSignal,
     ShadowStatus,
@@ -44,13 +52,22 @@ from src.ml.challenger import (
 )
 from src.ml.meta_labeler import label_candidates
 from src.ml.model_store import (
+    ArtifactExistsError,
+    ArtifactIntegrityError,
     ModelArtifact,
     PredictionResult,
     build_training_set,
     load_artifact,
+    load_h1_until,
     train_and_save_artifact,
 )
-from src.ml.registry import ModelRegistry, ModelRole, PromotionDecision, RegistryError
+from src.ml.registry import (
+    ModelRegistry,
+    ModelRole,
+    PromotionDecision,
+    RegistryError,
+    StaleChampionError,
+)
 from src.risk.firewall import AccountMode
 from src.strategy.base import H1_DELTA
 from src.strategy.gold_trend_pullback import GoldTrendPullback
@@ -103,6 +120,7 @@ def eur5() -> pd.DataFrame:
     return _h1("2022-01-03", 5000, 1.10, 0.0012, 0.00008, 5, seed=22)
 
 
+CFG90 = PromotionConfig(eval_days=90)  # hard floors (20 signals / 5 trades) unchanged
 A_AS_OF = pd.Timestamp("2022-05-16 00:00:00+00:00")
 B_AS_OF = pd.Timestamp("2022-06-15 00:00:00+00:00")
 C_AS_OF = pd.Timestamp("2022-09-01 00:00:00+00:00")
@@ -190,7 +208,7 @@ def shadow_db(gold5: pd.DataFrame, eur5: pd.DataFrame, artifacts: dict[str, Path
     store = _store(d / "paper.sqlite")
     ModelRegistry(store).register_initial_champion(artifacts["A"], now_utc=A_AS_OF)
     art = load_artifact(artifacts["A"])
-    broker = PaperBroker(store, art, _guard(d), model_id=art.model_id)
+    broker = PaperBroker(store, art, _guard(d), model_id=art.model_id)  # shadow rows logged
     broker.process_bars(gold5[gold5.index < CYCLE_AS_OF], eur5[eur5.index < CYCLE_AS_OF],
                         start_utc=A_AS_OF)
     store.close()
@@ -326,10 +344,9 @@ def test_challenger_split_has_zero_leakage(shadow_db: Path, gold5: pd.DataFrame,
                                            eur5: pd.DataFrame, artifacts: dict[str, Path],
                                            tmp_path: Path) -> None:
     store = _db_copy(shadow_db, tmp_path)
-    cfg = PromotionConfig(eval_days=60, min_eval_signals=5, min_challenger_trades=1)
     res = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
-                               challenger_root=tmp_path / "ch", config=cfg, dry_run=True)
-    eval_start = CYCLE_AS_OF - pd.Timedelta(days=60)
+                               challenger_root=tmp_path / "ch", config=CFG90, dry_run=True)
+    eval_start = CYCLE_AS_OF - pd.Timedelta(days=90)
     assert res.eval_start_utc == eval_start
     # train_pool: every label exits strictly before eval_start - 24h (purge + embargo)
     assert res.train_last_exit_utc is not None and res.train_last_exit_utc < eval_start - DAY
@@ -339,28 +356,15 @@ def test_challenger_split_has_zero_leakage(shadow_db: Path, gold5: pd.DataFrame,
     assert pd.DatetimeIndex(pool["exit_time"]).max() < eval_start - DAY
     # eval window: resolved shadow labels in [eval_start, as_of), known by as_of
     window = eval_window_frame(store, eval_start, CYCLE_AS_OF)
-    assert len(window) == res.n_eval_window >= 5
+    assert len(window) == res.n_eval_window >= 20
     assert (window["signal_time"] >= eval_start).all()
     assert (window["exit_time"] + H1_DELTA <= CYCLE_AS_OF).all()
-    assert res.eval_artifact_dir is not None
-    proxy = load_artifact(res.eval_artifact_dir)
-    assert proxy.data_cutoff_utc == eval_start - DAY < window["signal_time"].min()
+    assert res.eval_data_cutoff_utc == eval_start - DAY < window["signal_time"].min()
     champ_a = load_artifact(artifacts["A"])
     assert res.champion_min_scored_signal_utc is not None
     assert res.champion_min_scored_signal_utc > champ_a.data_cutoff_utc
+    assert res.n_scored == res.champion.n_scored == res.n_valid_features >= 20
     assert store.count("promotion_audit_log") == 1  # dry run wrote nothing (only the init row)
-
-    # A champion whose cutoff lies INSIDE the window is scored only on rows after it.
-    ModelRegistry(store).promote_challenger(artifacts["C"], {}, now_utc=C_AS_OF)
-    res2 = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
-                                challenger_root=tmp_path / "ch2", config=cfg, dry_run=True)
-    champ_c = load_artifact(artifacts["C"])
-    assert eval_start < champ_c.data_cutoff_utc < CYCLE_AS_OF
-    in_sample = int((window["signal_time"] <= champ_c.data_cutoff_utc).sum())
-    assert in_sample > 0 and res2.n_scored == res2.n_eval_window - in_sample
-    assert res2.champion_min_scored_signal_utc is not None
-    assert res2.champion_min_scored_signal_utc > champ_c.data_cutoff_utc
-    assert res2.champion.n_scored == res2.n_scored
     store.close()
 
 
@@ -402,12 +406,10 @@ def test_promotion_gate_rejects_bad_challengers(
     assert champ is not None
     _fake_scores(monkeypatch, champ.model_id, _score(champ.model_id),
                  _score("x", **chal_kw))
-    cfg = PromotionConfig(eval_days=60, min_eval_signals=5, min_challenger_trades=5)
     res = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
-                               challenger_root=tmp_path / "ch", config=cfg)
+                               challenger_root=tmp_path / "ch", config=CFG90)
     assert res.decision == "REJECTED" and any(f.startswith(code) for f in res.failures)
-    assert res.deploy_artifact_dir is None and not (tmp_path / "ch" / (
-        f"cycle_{CYCLE_AS_OF:%Y%m%dT%H%M%SZ}") / "deploy").exists()
+    assert res.promoted is None and store.count("model_registry") == 1
     after = reg.champion()
     assert after is not None and after.model_id == champ.model_id  # champion stays
     last = reg.audit_log(limit=1)[0]
@@ -422,7 +424,7 @@ def test_promotion_gate_rejects_undersampled_window(
     shadow_db: Path, gold5: pd.DataFrame, eur5: pd.DataFrame, tmp_path: Path,
 ) -> None:
     store = _db_copy(shadow_db, tmp_path)
-    cfg = PromotionConfig(eval_days=60, min_eval_signals=10_000)
+    cfg = PromotionConfig(min_eval_signals=10_000)
     res = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
                                challenger_root=tmp_path / "ch", config=cfg)
     assert res.decision == "REJECTED"
@@ -444,22 +446,23 @@ def test_promotion_gate_promotes_passing_challenger_atomically(
     epoch = store.load_account().shield_epoch
     _fake_scores(monkeypatch, old.model_id, _score(old.model_id),
                  _score("x", avg_r=0.35, brier=0.221, halt=0.4))
-    cfg = PromotionConfig(eval_days=60, min_eval_signals=5)
     res = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
-                               challenger_root=tmp_path / "ch", config=cfg,
+                               challenger_root=tmp_path / "ch", config=CFG90,
                                now_utc=CYCLE_AS_OF)
     assert res.decision == "PROMOTED" and res.passed and all(res.gates.values())
     new = reg.champion()
+    eval_start = CYCLE_AS_OF - pd.Timedelta(days=90)
     assert new is not None and res.promoted is not None
-    assert new.model_id == res.candidate_model_id == "gold_pullback_lgbm_20221003T000000Z"
+    assert new.model_id == res.candidate_model_id == res.eval_model_id == (
+        "gold_pullback_lgbm_20220705T000000Z")
     assert new.previous_champion_id == old.model_id
-    assert new.data_cutoff_utc == CYCLE_AS_OF - DAY > old.data_cutoff_utc
+    assert new.data_cutoff_utc == eval_start - DAY > old.data_cutoff_utc
     prev = reg.get(old.model_id)
     assert prev is not None and prev.role is ModelRole.ARCHIVED
     assert [e.role for e in reg.entries()].count(ModelRole.CHAMPION) == 1
     deploy = load_artifact(new.artifact_dir)  # the promoted artifact verifies on disk
     assert str(deploy.manifest["sha256"]) == new.sha256
-    assert pd.Timestamp(str(deploy.manifest["train_last_exit_utc"])) < CYCLE_AS_OF - DAY
+    assert pd.Timestamp(str(deploy.manifest["train_last_exit_utc"])) < eval_start - DAY
     last = reg.audit_log(limit=1)[0]
     assert last.decision is PromotionDecision.PROMOTED
     assert last.challenger_model_id == new.model_id and last.champion_model_id == old.model_id
@@ -519,17 +522,20 @@ def test_registry_rollback_restores_previous_champion_atomically(
     a = reg.register_initial_champion(artifacts["A"], now_utc=A_AS_OF)
     with pytest.raises(RegistryError, match="CHAMPION_EXISTS"):
         reg.register_initial_champion(artifacts["B"])
-    b = reg.promote_challenger(artifacts["B"], {"why": "test"}, now_utc=B_AS_OF)
-    c = reg.promote_challenger(artifacts["C"], {"why": "test"}, now_utc=C_AS_OF)
+    b = reg.promote_challenger(artifacts["B"], {"why": "test"}, now_utc=B_AS_OF,
+                               expected_champion_id=a.model_id)
+    c = reg.promote_challenger(artifacts["C"], {"why": "test"}, now_utc=C_AS_OF,
+                               expected_champion_id=b.model_id)
     assert c.previous_champion_id == b.model_id and b.previous_champion_id == a.model_id
     with pytest.raises(RegistryError, match="DUPLICATE_MODEL_ID"):
-        reg.promote_challenger(_copy_art(artifacts["B"], tmp_path / "old"), {})
+        reg.promote_challenger(_copy_art(artifacts["B"], tmp_path / "old"), {},
+                               expected_champion_id=c.model_id)
     older_as_of = pd.Timestamp("2022-07-01T00:00:00Z")  # new id, but older than champion C
     older = train_and_save_artifact(
         gold5[gold5.index < older_as_of], eur5[eur5.index < older_as_of],
         as_of_utc=older_as_of, out_root=tmp_path / "older")
     with pytest.raises(RegistryError, match="NOT_FRESHER"):
-        reg.promote_challenger(older, {})
+        reg.promote_challenger(older, {}, expected_champion_id=c.model_id)
     assert store.count("model_registry") == 3
     # the database itself refuses a second CHAMPION
     with pytest.raises(sqlite3.IntegrityError), store.transaction() as conn:
@@ -558,8 +564,9 @@ def test_registry_rollback_fails_closed_on_tampered_previous(
     a_dir = _copy_art(artifacts["A"], tmp_path / "a")
     store = _store(tmp_path / "r.sqlite")
     reg = ModelRegistry(store)
-    reg.register_initial_champion(a_dir, now_utc=A_AS_OF)
-    b = reg.promote_challenger(artifacts["B"], {}, now_utc=B_AS_OF)
+    a = reg.register_initial_champion(a_dir, now_utc=A_AS_OF)
+    b = reg.promote_challenger(artifacts["B"], {}, now_utc=B_AS_OF,
+                               expected_champion_id=a.model_id)
     if attack == "append_byte":
         with (a_dir / "model.joblib").open("ab") as fh:
             fh.write(b"\x00")
@@ -585,17 +592,17 @@ def test_registry_promotion_verifies_challenger_before_lock(
 ) -> None:
     store = _store(tmp_path / "r.sqlite")
     reg = ModelRegistry(store)
-    reg.register_initial_champion(artifacts["A"])
+    a = reg.register_initial_champion(artifacts["A"])
     bad = _copy_art(artifacts["B"], tmp_path / "bad")
     with (bad / "model.joblib").open("ab") as fh:
         fh.write(b"\x00")
     with pytest.raises(RegistryError, match="ARTIFACT_INTEGRITY"):
-        reg.promote_challenger(bad, {})
+        reg.promote_challenger(bad, {}, expected_champion_id=a.model_id)
     champ = reg.champion()
     assert champ is not None and champ.model_id == load_artifact(artifacts["A"]).model_id
     assert store.count("model_registry") == 1
     with pytest.raises(RegistryError, match=r"DUPLICATE_MODEL_ID|NOT_FRESHER"):
-        reg.promote_challenger(artifacts["A"], {})
+        reg.promote_challenger(artifacts["A"], {}, expected_champion_id=a.model_id)
     store.close()
 
 
@@ -607,8 +614,9 @@ def test_drift_shield_engages_blocks_entries_and_keeps_managing(
 ) -> None:
     store = _store(tmp_path / "d.sqlite")
     reg = ModelRegistry(store)
-    reg.register_initial_champion(artifacts["A"])
-    broker = PaperBroker(store, ConstPredictor(0.80), _guard(tmp_path), drift_auto_shield=True)
+    a_id = reg.register_initial_champion(artifacts["A"]).model_id
+    broker = PaperBroker(store, ConstPredictor(0.80), _guard(tmp_path), model_id=a_id,
+                         drift_auto_shield=True)
     cut = pd.Timestamp(gold.index[2300])
     rep = broker.process_bars(gold, eur, start_utc=START, through_utc=cut)
     acct = store.load_account()
@@ -635,16 +643,20 @@ def test_drift_shield_engages_blocks_entries_and_keeps_managing(
     # The latch survives a restart and a later bar never clears it by itself.
     store.close()
     store = SQLiteStateStore(tmp_path / "d.sqlite")
-    broker = PaperBroker(store, ConstPredictor(0.80), _guard(tmp_path), drift_auto_shield=True)
+    broker = PaperBroker(store, ConstPredictor(0.80), _guard(tmp_path), model_id=a_id,
+                         drift_auto_shield=True)
     mid = pd.Timestamp(gold.index[2500])
     broker.process_bars(gold, eur, start_utc=START, through_utc=mid)
     assert store.load_account().shadow_only_mode
     # A promoted Challenger clears the shield; entries resume on the next candidate.
     reg = ModelRegistry(store)
-    reg.promote_challenger(artifacts["B"], {}, now_utc=mid)
+    b_id = reg.promote_challenger(artifacts["B"], {}, now_utc=mid,
+                                  expected_champion_id=a_id).model_id
     acct = store.load_account()
     assert not acct.shadow_only_mode and acct.shield_peak_equity == acct.last_close_equity
     assert acct.drift_baseline_trade_id == store.count("trade_history")
+    broker = PaperBroker(store, ConstPredictor(0.80), _guard(tmp_path), model_id=b_id,
+                         drift_auto_shield=True)  # the next tick loads the new champion
     rep2 = broker.process_bars(gold, eur, start_utc=START)
     later = [r for r in store.audit_rows() if pd.Timestamp(r["bar_utc"]) > mid
              and r["signal"] != 0 and r["decision"] not in ("NO_CONTIGUOUS_NEXT_BAR",)]
@@ -724,8 +736,9 @@ def test_resume_clears_shadow_only_but_never_halt_or_kill(tmp_path: Path) -> Non
 def _registry_store(tmp_path: Path, artifacts: dict[str, Path]) -> SQLiteStateStore:
     store = _store(tmp_path / "tg.sqlite")
     reg = ModelRegistry(store)
-    reg.register_initial_champion(artifacts["A"], now_utc=A_AS_OF)
-    reg.promote_challenger(artifacts["B"], {"gates": "ok"}, now_utc=B_AS_OF)
+    a = reg.register_initial_champion(artifacts["A"], now_utc=A_AS_OF)
+    reg.promote_challenger(artifacts["B"], {"gates": "ok"}, now_utc=B_AS_OF,
+                           expected_champion_id=a.model_id)
     return store
 
 
@@ -828,3 +841,409 @@ def test_account_state_migration_adds_stage5_columns(tmp_path: Path) -> None:
     assert isinstance(a, AccountState) and not a.shadow_only_mode and a.shield_epoch == 0
     assert a.shield_peak_equity is None and store.count("shadow_signals") == 0
     store.close()
+
+
+# --------------------------------------------------------------------------------------------
+# 7. Stage 5.1 regression tests (Codex adversarial MLOps / concurrency audit, 8 findings)
+# --------------------------------------------------------------------------------------------
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def daemon() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("aura_run_paper_daemon",
+                                                  ROOT / "scripts" / "run_paper_daemon.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _Spy:
+    def __init__(self, fn: Any) -> None:
+        self.fn, self.calls = fn, 0
+
+    def __call__(self, *a: Any, **kw: Any) -> Any:
+        self.calls += 1
+        return self.fn(*a, **kw)
+
+
+def test_s51_1_promotes_exact_evaluated_artifact_without_refit(
+    shadow_db: Path, gold5: pd.DataFrame, eur5: pd.DataFrame, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _db_copy(shadow_db, tmp_path)
+    reg = ModelRegistry(store)
+    old = reg.champion()
+    assert old is not None
+    _fake_scores(monkeypatch, old.model_id, _score(old.model_id),
+                 _score("x", avg_r=0.40, brier=0.215))
+    spy = _Spy(train_and_save_artifact)
+    monkeypatch.setattr(challenger_mod, "train_and_save_artifact", spy)
+    res = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
+                               challenger_root=tmp_path / "ch", config=CFG90)
+    assert res.decision == "PROMOTED" and spy.calls == 1  # trained ONCE, never refit
+    new = reg.champion()
+    assert new is not None and res.eval_artifact_dir is not None
+    assert new.model_id == res.eval_model_id and new.sha256 == res.eval_sha256
+    assert new.artifact_dir == res.eval_artifact_dir.resolve()  # the evaluated directory
+    assert new.data_cutoff_utc == res.eval_data_cutoff_utc
+    cycle_dir = tmp_path / "ch" / f"cycle_{CYCLE_AS_OF:%Y%m%dT%H%M%SZ}"
+    assert [p.name for p in cycle_dir.iterdir()] == [res.eval_artifact_dir.name]
+    store.close()
+
+
+def test_s51_1_no_new_training_data_fails_closed_before_training(
+    shadow_db: Path, gold5: pd.DataFrame, eur5: pd.DataFrame, artifacts: dict[str, Path],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _db_copy(shadow_db, tmp_path)
+    reg = ModelRegistry(store)
+    a = reg.champion()
+    assert a is not None
+    c = reg.promote_challenger(artifacts["C"], {}, expected_champion_id=a.model_id)
+    eval_start = CYCLE_AS_OF - pd.Timedelta(days=90)
+    assert eval_start <= c.data_cutoff_utc  # the window overlaps the champion's own data
+    spy = _Spy(train_and_save_artifact)
+    monkeypatch.setattr(challenger_mod, "train_and_save_artifact", spy)
+    res = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
+                               challenger_root=tmp_path / "ch", config=CFG90)
+    assert res.decision == "REJECTED" and res.failures[0].startswith("NO_NEW_TRAINING_DATA")
+    assert spy.calls == 0 and not (tmp_path / "ch").exists()  # failed BEFORE training
+    champ = reg.champion()
+    assert champ is not None and champ.model_id == c.model_id
+    assert reg.audit_log(limit=1)[0].reason.startswith("NO_NEW_TRAINING_DATA")
+    # Tie-by-construction: eval_start == the champion's own as_of is refused as well.
+    tie = run_challenger_cycle(store, gold5, eur5, as_of_utc=C_AS_OF + pd.Timedelta(days=90),
+                               challenger_root=tmp_path / "ch2", config=CFG90, dry_run=True)
+    assert tie.failures[0].startswith("NO_NEW_TRAINING_DATA") and spy.calls == 0
+    store.close()
+
+
+def test_s51_2_concurrent_champion_swap_aborts_stale_promotion(
+    shadow_db: Path, gold5: pd.DataFrame, eur5: pd.DataFrame, artifacts: dict[str, Path],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _db_copy(shadow_db, tmp_path)
+    reg = ModelRegistry(store)
+    a = reg.champion()
+    assert a is not None
+    # Direct API: a stale expected champion is refused inside the lock, nothing written.
+    with pytest.raises(StaleChampionError, match="CONCURRENT_CHAMPION_CHANGED"):
+        reg.promote_challenger(artifacts["B"], {}, expected_champion_id="someone_else")
+    assert store.count("model_registry") == 1
+    # In a cycle: another process promotes B between scoring and the promotion.
+    _fake_scores(monkeypatch, a.model_id, _score(a.model_id), _score("x", avg_r=0.4))
+    original = ModelRegistry.promote_challenger
+
+    def racing(self: ModelRegistry, *args: Any, **kw: Any) -> Any:
+        other = SQLiteStateStore(tmp_path / "copy.sqlite")  # a second process
+        original(ModelRegistry(other), artifacts["B"], {}, expected_champion_id=a.model_id)
+        other.close()
+        return original(self, *args, **kw)
+
+    monkeypatch.setattr(ModelRegistry, "promote_challenger", racing)
+    res = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
+                               challenger_root=tmp_path / "ch", config=CFG90)
+    assert res.decision == "ABORTED_STALE_CHAMPION" and res.promoted is None
+    roles = {e.model_id: e.role for e in reg.entries()}
+    b_id = load_artifact(artifacts["B"]).model_id
+    assert roles == {a.model_id: ModelRole.ARCHIVED, b_id: ModelRole.CHAMPION}
+    assert res.eval_model_id not in roles  # the stale candidate was never registered
+    store.close()
+
+
+def test_s51_2_stale_model_bar_commit_rejects_entry_and_keeps_champion_id(
+    gold: pd.DataFrame, eur: pd.DataFrame, artifacts: dict[str, Path], tmp_path: Path,
+) -> None:
+    ref = _engine_trades(gold, START, 0.80)
+    entry = pd.Timestamp(ref["entry_time"].iloc[3])
+    store = _store(tmp_path / "m.sqlite")
+    reg = ModelRegistry(store)
+    a = reg.register_initial_champion(artifacts["A"])
+    broker = PaperBroker(store, ConstPredictor(0.80), _guard(tmp_path), model_id=a.model_id)
+    broker.process_bars(gold, eur, start_utc=START, through_utc=entry - H1_DELTA)
+    assert store.count("open_positions") == 0
+    b = reg.promote_challenger(artifacts["B"], {}, expected_champion_id=a.model_id)
+    rep = broker.process_bars(gold, eur, start_utc=START, through_utc=entry)  # stale broker
+    row = next(r for r in store.audit_rows() if r["bar_utc"] == f"{entry:%Y-%m-%dT%H:%M:%SZ}")
+    assert row["decision"] == "CONCURRENT_MODEL_CHANGE" and rep.concurrent_blocks == 1
+    assert store.count("open_positions") == 0  # no trade scored by the stale model
+    acct = store.load_account()
+    assert acct.last_processed_bar_utc == entry
+    assert acct.model_id == b.model_id  # never written backward to the stale id
+    store.close()
+
+
+def test_s51_3_trusted_digest_is_checked_before_any_unpickle(
+    artifacts: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(tmp_path / "h.sqlite")
+    reg = ModelRegistry(store)
+    reg.register_initial_champion(artifacts["A"])
+    calls: list[int] = []
+    real_load = joblib.load
+
+    def counting_load(*a: Any, **kw: Any) -> Any:
+        calls.append(1)
+        return real_load(*a, **kw)
+
+    monkeypatch.setattr(joblib, "load", counting_load)  # the module model_store calls
+    with pytest.raises(ArtifactIntegrityError, match="trusted digest"):
+        load_artifact(artifacts["A"], expected_sha256="0" * 64)
+    with store.transaction() as c:  # the registry's recorded digest no longer matches
+        c.execute("UPDATE model_registry SET sha256 = ?", ("f" * 64,))
+    with pytest.raises(RegistryError, match="ARTIFACT_INTEGRITY"):
+        reg.load_champion_artifact()
+    assert calls == []  # mismatching bytes were NEVER deserialised
+    load_artifact(artifacts["A"])  # sanity: a genuine load does unpickle once
+    assert calls == [1]
+    store.close()
+
+
+def test_s51_3_artifact_dirs_are_immutable_and_content_addressed(
+    gold5: pd.DataFrame, eur5: pd.DataFrame, tmp_path: Path,
+) -> None:
+    as_of = pd.Timestamp("2022-04-01T00:00:00Z")
+
+    def train() -> Path:
+        return train_and_save_artifact(gold5[gold5.index < as_of], eur5[eur5.index < as_of],
+                                       as_of_utc=as_of, out_root=tmp_path / "m")
+
+    first = train()
+    art = load_artifact(first)
+    digest = hashlib.sha256((first / "model.joblib").read_bytes()).hexdigest()
+    assert first.name == f"{art.model_id}_{digest[:12]}"
+    assert train() == first  # byte-identical re-train re-uses the verified directory
+    assert [p.name for p in (tmp_path / "m").iterdir()] == [first.name]  # no temp leftovers
+    with (first / "model.joblib").open("ab") as fh:  # the published directory is altered
+        fh.write(b"\x00")
+    tampered = (first / "model.joblib").read_bytes()
+    with pytest.raises(ArtifactExistsError, match="refusing to overwrite"):
+        train()
+    assert (first / "model.joblib").read_bytes() == tampered  # never overwritten in place
+
+
+def test_s51_4_missing_feature_rows_do_not_count_toward_min_signals(
+    shadow_db: Path, gold5: pd.DataFrame, eur5: pd.DataFrame, tmp_path: Path,
+) -> None:
+    store = _db_copy(shadow_db, tmp_path)
+    eval_start = CYCLE_AS_OF - pd.Timedelta(days=90)
+    full = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
+                                challenger_root=tmp_path / "a", config=CFG90, dry_run=True)
+    window = eval_window_frame(store, eval_start, CYCLE_AS_OF)
+    n = len(window)
+    assert full.n_scored == n >= 20
+    # Break the logged feature vector of n - 19 rows (null / missing key / non-finite).
+    stamps = [f"{t:%Y-%m-%dT%H:%M:%SZ}" for t in window["signal_time"][: n - 19]]
+    with store.transaction() as c:
+        for k, ts in enumerate(stamps):
+            row = c.execute("SELECT features_json FROM shadow_signals WHERE signal_bar_utc = ?",
+                            (ts,)).fetchone()
+            feats = json.loads(row[0])
+            if k % 3 == 0:
+                new = None
+            elif k % 3 == 1:
+                feats.pop("ctx_adx14")
+                new = json.dumps(feats)
+            else:
+                feats["vol_realized24"] = None
+                new = json.dumps(feats)
+            c.execute("UPDATE shadow_signals SET features_json = ? WHERE signal_bar_utc = ?",
+                      (new, ts))
+    res = run_challenger_cycle(store, gold5, eur5, as_of_utc=CYCLE_AS_OF,
+                               challenger_root=tmp_path / "b", config=CFG90, dry_run=True)
+    assert res.n_eval_window == n and res.n_valid_features == 19 == res.n_scored
+    assert res.failures[0] == "INSUFFICIENT_EVAL_SIGNALS(19<20)"
+    assert res.champion.n_scored == 19
+    store.close()
+
+
+def test_s51_4_hard_minima_cannot_be_lowered(daemon: ModuleType) -> None:
+    with pytest.raises(ValueError, match="min_eval_signals"):
+        PromotionConfig(min_eval_signals=19)
+    with pytest.raises(ValueError, match="min_challenger_trades"):
+        PromotionConfig(min_challenger_trades=4)
+    for argv in (["check-retrain", "--dry-run", "--min-eval-signals", "5"],
+                 ["check-retrain", "--min-challenger-trades", "1"],
+                 ["simulate-self-improve", "--min-eval-signals", "19"]):
+        with pytest.raises(SystemExit) as exc:
+            daemon.main(argv)
+        assert exc.value.code == 2  # argparse error: below the hard floor
+
+
+def test_s51_5_concurrent_kill_flattens_open_position_on_exact_bar(
+    gold: pd.DataFrame, eur: pd.DataFrame, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ref = _engine_trades(gold, START, 0.80)
+    held = ref[ref["exit_time"] - ref["entry_time"] >= pd.Timedelta(hours=4)].iloc[0]
+    entry = pd.Timestamp(held["entry_time"])
+    store = _store(tmp_path / "k.sqlite")
+    broker = PaperBroker(store, ConstPredictor(0.80), _guard(tmp_path))
+    broker.process_bars(gold, eur, start_utc=START, through_utc=entry)
+    assert store.count("open_positions") == 1
+    idx = pd.DatetimeIndex(gold.index)
+    nxt = pd.Timestamp(idx[int(idx.searchsorted(entry)) + 1])
+    original = store.commit_bar
+    raced: list[CommitResult] = []
+
+    def racing_commit(**kw: Any) -> CommitResult:
+        if not raced:  # /kill lands (other connection) after evaluation, before the commit
+            other = SQLiteStateStore(tmp_path / "k.sqlite")
+            other.activate_kill_switch(nxt)  # requested at this bar's open
+            other.close()
+        out = original(**kw)
+        raced.append(out)
+        return out
+
+    monkeypatch.setattr(store, "commit_bar", racing_commit)
+    rep = broker.process_bars(gold, eur, start_utc=START, through_utc=nxt)
+    assert raced[0].blocked_flag == "kill_switch_active" and not raced[0].committed
+    assert raced[1].committed and rep.concurrent_blocks == 1
+    last = store.trade_history()[-1]
+    assert last["exit_reason"] == "KILL_SWITCH"
+    assert last["exit_time_utc"] == f"{nxt:%Y-%m-%dT%H:%M:%SZ}"  # flattened on THIS bar
+    assert store.count("open_positions") == 0
+    assert store.load_account().last_processed_bar_utc == nxt
+
+
+def _m15_frame(stamps: list[pd.Timestamp], price: float) -> pd.DataFrame:
+    idx = pd.DatetimeIndex(stamps, name="timestamp")
+    df = pd.DataFrame(index=idx)
+    for side, off in (("bid", 0.0), ("ask", 0.3)):
+        df[f"{side}_open"] = price + off
+        df[f"{side}_high"] = price + off + 1.0
+        df[f"{side}_low"] = price + off - 1.0
+        df[f"{side}_close"] = price + off + 0.5
+    df["volume"] = 1.0
+    return df
+
+
+def test_s51_6_incomplete_hour_dropped_in_live_feed_and_training(tmp_path: Path) -> None:
+    hours = pd.date_range("2026-11-02 08:00", periods=4, freq="1h", tz=UTC_)
+    stamps = [h + pd.Timedelta(minutes=m) for h in hours for m in (0, 15, 30, 45)]
+    missing = hours[1] + pd.Timedelta(minutes=15)  # 09:15 never arrived
+    stamps = [t for t in stamps if t != missing]
+    m15 = _m15_frame(stamps, 4000.0)
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    m15.to_parquet(raw / "XAUUSD_M15.parquet")
+    end = hours[-1] + H1_DELTA
+    live = complete_h1(m15, end)
+    training = load_h1_until("XAUUSD", end, raw)
+    assert list(live.index) == list(training.index) == [hours[0], hours[2], hours[3]]
+    pd.testing.assert_frame_equal(live, training)
+
+
+def _run_once_env(daemon: ModuleType, tmp_path: Path, gold5: pd.DataFrame,
+                  eur5: pd.DataFrame, artifacts: dict[str, Path],
+                  monkeypatch: pytest.MonkeyPatch) -> tuple[Path, pd.Timestamp]:
+    models = tmp_path / "models"
+    models.mkdir()
+    _copy_art(artifacts["A"], models)
+    monkeypatch.setattr(daemon, "MODEL_ROOT", models)
+    monkeypatch.setattr(daemon, "CHALLENGER_ROOT", tmp_path / "challengers")
+
+    class Feed:
+        def __init__(self, raw: Path) -> None:
+            pass
+
+        def fetch_h1(self, symbol: str, end_exclusive: pd.Timestamp) -> pd.DataFrame:
+            b = gold5 if symbol == "XAUUSD" else eur5
+            return b[b.index < end_exclusive]
+
+    monkeypatch.setattr(daemon, "LocalParquetFeed", Feed)
+    monkeypatch.delenv("AURA_TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("AURA_TELEGRAM_CHAT_ID", raising=False)
+    db = tmp_path / "paper.sqlite"
+    store = _store(db)
+    with store.transaction() as c:  # drift shield on => an auto-retrain is due
+        c.execute("UPDATE account_state SET shadow_only_mode = 1, shadow_only_reason = 'drift'")
+    store.close()
+    bar = pd.Timestamp(gold5.index[3000])
+    return db, bar
+
+
+@pytest.mark.parametrize("fault", ["disk_full_marker", "timeout"])
+def test_s51_7_run_once_survives_retrain_failures(
+    daemon: ModuleType, gold5: pd.DataFrame, eur5: pd.DataFrame, artifacts: dict[str, Path],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    fault: str,
+) -> None:
+    db, bar = _run_once_env(daemon, tmp_path, gold5, eur5, artifacts, monkeypatch)
+    now = bar + pd.Timedelta(hours=1, minutes=5)
+    argv = ["run-once", "--db", str(db), "--offline", "--now", now.isoformat()]
+    if fault == "disk_full_marker":
+        real_kv_set = SQLiteStateStore.kv_set
+
+        def kv_set(self: SQLiteStateStore, key: str, value: str) -> None:
+            if key == "last_challenger_cycle_utc":
+                raise sqlite3.OperationalError("database or disk is full")
+            real_kv_set(self, key, value)
+
+        monkeypatch.setattr(SQLiteStateStore, "kv_set", kv_set)
+    else:
+        def slow_cycle(*a: Any, **kw: Any) -> Any:
+            time.sleep(30)
+            raise AssertionError("unreachable")
+
+        monkeypatch.setattr(daemon, "run_challenger_cycle", slow_cycle)
+        argv += ["--retrain-timeout-seconds", "0.5"]
+    t0 = time.monotonic()
+    assert daemon.main(argv) == 0  # run-once never crashes
+    elapsed = time.monotonic() - t0
+    out = capsys.readouterr().out
+    after = SQLiteStateStore(db)
+    acct = after.load_account()
+    assert acct.last_processed_bar_utc == bar  # the bar (exits / kill state) is committed
+    assert after.count("decision_audit_log") == 1
+    if fault == "disk_full_marker":
+        assert "RETRAIN_FAILED" in out and "disk is full" in out
+        assert after.kv_get("last_challenger_cycle_utc") is None
+    else:
+        assert "RETRAIN_TIMEOUT" in out and elapsed < 15
+        assert after.kv_get("last_challenger_cycle_utc") is not None  # attempt marker
+    after.close()
+
+
+def test_s51_8_check_retrain_dry_run_has_zero_side_effects(
+    daemon: ModuleType, shadow_db: Path, gold5: pd.DataFrame, eur5: pd.DataFrame,
+    artifacts: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    challengers = tmp_path / "challengers"
+    challengers.mkdir()
+    monkeypatch.setattr(daemon, "CHALLENGER_ROOT", challengers)
+    monkeypatch.setattr(daemon, "load_training_bars", lambda raw, as_of: (
+        gold5[gold5.index < as_of], eur5[eur5.index < as_of]))
+    tmp_root = Path(tempfile.gettempdir())
+    temps_before = set(tmp_root.glob("aura-challenger-dryrun-*"))
+    as_of = CYCLE_AS_OF.isoformat()
+
+    def snapshot(db: Path) -> tuple[str, int, int, int]:
+        s = SQLiteStateStore(db, read_only=True)
+        counts = (s.count("model_registry"), s.count("promotion_audit_log"), s.count("kv"))
+        s.close()
+        return hashlib.sha256(db.read_bytes()).hexdigest(), *counts
+
+    # (a) registered champion
+    db = tmp_path / "a.sqlite"
+    shutil.copy(shadow_db, db)
+    before = snapshot(db)
+    assert daemon.main(["check-retrain", "--dry-run", "--db", str(db), "--as-of", as_of,
+                        "--eval-days", "90"]) == 0
+    assert snapshot(db) == before
+    # (b) empty registry: --artifact is verified in memory only, never registered
+    db_b = tmp_path / "b.sqlite"
+    shutil.copy(shadow_db, db_b)
+    s = SQLiteStateStore(db_b)
+    with s.transaction() as c:
+        c.execute("DELETE FROM model_registry")
+        c.execute("DELETE FROM promotion_audit_log")
+    s.close()
+    before_b = snapshot(db_b)
+    assert before_b[1:3] == (0, 0)
+    assert daemon.main(["check-retrain", "--dry-run", "--db", str(db_b), "--as-of", as_of,
+                        "--eval-days", "90", "--artifact", str(artifacts["A"])]) == 0
+    assert snapshot(db_b) == before_b
+    assert list(challengers.rglob("*")) == []  # zero files under data/models/challengers
+    assert set(tmp_root.glob("aura-challenger-dryrun-*")) == temps_before  # temp dir removed

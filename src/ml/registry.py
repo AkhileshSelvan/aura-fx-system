@@ -14,8 +14,13 @@ Integrity rules (fail closed - a :class:`RegistryError` and NO state change):
 * every artifact is verified with :func:`~src.ml.model_store.load_artifact` (single-read
   SHA-256 before unpickling, embedded-metadata binding, ``schema_version == 1``) **before** the
   ``BEGIN IMMEDIATE`` write lock is taken;
-* a promotion needs a current champion, a never-registered ``model_id`` and a strictly newer
-  ``data_cutoff_utc``; inside the lock the champion is re-read and must be unchanged;
+* a promotion names the champion it was evaluated against (``expected_champion_id``); inside
+  the lock the current ``CHAMPION`` must still be exactly that model, else
+  :class:`StaleChampionError` (``CONCURRENT_CHAMPION_CHANGED``) and nothing is written. It also
+  needs a never-registered ``model_id``, a strictly newer ``data_cutoff_utc`` and (optionally)
+  the exact SHA-256 that was evaluated;
+* a registered artifact is always re-loaded with the registry's recorded SHA-256 as the trusted
+  digest, checked on the raw bytes BEFORE anything is unpickled;
 * a rollback restores ``previous_champion_id`` only if that row is ``ARCHIVED`` and its artifact
   on disk still verifies AND still hashes to the SHA-256 recorded at registration;
 * nothing here can touch ``halt_latched`` or ``kill_switch_active``. A promotion (and only a
@@ -53,6 +58,7 @@ __all__ = [
     "PromotionDecision",
     "RegistryEntry",
     "RegistryError",
+    "StaleChampionError",
     "verify_artifact",
 ]
 
@@ -61,6 +67,10 @@ _REQUIRED_SCHEMA: Final[int] = 1
 
 class RegistryError(RuntimeError):
     """Registry operation refused (fail closed: nothing was written)."""
+
+
+class StaleChampionError(RegistryError):
+    """The champion changed (concurrent promotion / rollback) since the caller evaluated it."""
 
 
 class ModelRole(StrEnum):
@@ -103,11 +113,12 @@ class AuditEntry:
 def verify_artifact(artifact_dir: Path, *, expected_sha256: str | None = None) -> ModelArtifact:
     """``load_artifact`` + explicit schema / registry-hash binding. Raises :class:`RegistryError`.
 
-    ``load_artifact`` reads ``model.joblib`` ONCE, hashes those bytes and only then unpickles
-    them from memory, so the verified bytes are exactly the executed bytes.
+    ``load_artifact`` reads ``model.joblib`` ONCE, hashes those bytes and - only if they match
+    the manifest AND ``expected_sha256`` - unpickles them from memory, so the verified bytes are
+    exactly the executed bytes and a mismatching file is never deserialised.
     """
     try:
-        art = load_artifact(Path(artifact_dir))
+        art = load_artifact(Path(artifact_dir), expected_sha256=expected_sha256)
     except ArtifactIntegrityError as exc:
         raise RegistryError(f"ARTIFACT_INTEGRITY: {exc}") from None
     except Exception as exc:
@@ -247,19 +258,28 @@ class ModelRegistry:
         challenger_dir: Path,
         metrics_diff: Mapping[str, Any],
         *,
+        expected_champion_id: str,
+        expected_sha256: str | None = None,
         now_utc: datetime | pd.Timestamp | None = None,
         reason: str = "ALL_GATES_PASSED",
     ) -> RegistryEntry:
-        """Atomically: CHAMPION -> ARCHIVED, challenger -> CHAMPION, audit row, shield reset."""
-        art = verify_artifact(challenger_dir)  # before BEGIN IMMEDIATE (no lock held on IO)
-        expected = self.champion()
-        if expected is None:
-            raise RegistryError("NO_CHAMPION: register an initial champion first")
+        """Atomically: CHAMPION -> ARCHIVED, challenger -> CHAMPION, audit row, shield reset.
+
+        ``expected_champion_id``: the champion the challenger was evaluated against. If the
+        current champion differs inside the write lock, :class:`StaleChampionError` is raised and
+        nothing changes. ``expected_sha256``: the exact evaluated bytes (promote what was tested).
+        """
+        # Verified before BEGIN IMMEDIATE (no lock held during disk IO / hashing).
+        art = verify_artifact(challenger_dir, expected_sha256=expected_sha256)
         at = _now(now_utc)
         with self.store.transaction() as c:
             row = c.execute("SELECT * FROM model_registry WHERE role = 'CHAMPION'").fetchone()
-            if row is None or row["model_id"] != expected.model_id:
-                raise RegistryError("CONCURRENT_REGISTRY_CHANGE: champion changed; retry")
+            if row is None:
+                raise RegistryError("NO_CHAMPION: register an initial champion first")
+            if row["model_id"] != expected_champion_id:
+                raise StaleChampionError(
+                    f"CONCURRENT_CHAMPION_CHANGED: evaluated against {expected_champion_id}, "
+                    f"current champion is {row['model_id']}; nothing changed")
             champ = _entry(row)
             if c.execute("SELECT 1 FROM model_registry WHERE model_id = ?",
                          (art.model_id,)).fetchone():

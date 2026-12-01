@@ -13,9 +13,18 @@ The artifact is the exact frozen Stage 3 recipe - nothing is re-tuned:
   ``avg_win_r`` / ``avg_loss_r`` - byte-for-byte the computation of
   :func:`~src.ml.meta_labeler.fit_predict_fold`.
 
-Layout: ``<out_root>/gold_pullback_lgbm_<YYYYmmddTHHMMSSZ>/{model.joblib, manifest.json}``.
-:func:`load_artifact` verifies the SHA-256 of ``model.joblib`` **before** unpickling (a pickle
-can execute code) and checks the manifest schema and its agreement with the bundle.
+Layout (Stage 5.1, immutable + content-addressed):
+``<out_root>/gold_pullback_lgbm_<YYYYmmddTHHMMSSZ>_<sha256[:12]>/{model.joblib, manifest.json}``.
+The files are written into a hidden temp sibling directory and published with one atomic
+``os.rename``; an existing artifact directory is never overwritten in place (a byte-identical
+re-train re-uses the existing, re-verified directory; anything else is refused).
+:func:`load_artifact` verifies the SHA-256 of ``model.joblib`` - against the manifest AND, when
+given, against a trusted ``expected_sha256`` (e.g. the registry row) - **before** unpickling (a
+pickle can execute code) and checks the manifest schema and its agreement with the bundle.
+
+Bars: :func:`load_h1_until` keeps only COMPLETE H1 hours (all four M15 bars ``:00 :15 :30
+:45``), exactly like the live :class:`~src.execution.feeds.DukascopyFeed`, so training labels,
+live shadow labels and Challenger evaluation labels share one bar-eligibility rule.
 
 :meth:`ModelArtifact.predict_meta_prob_eq` fails closed: any missing / non-finite feature or any
 internal error yields ``meta_prob_eq = 0.0`` (below every firewall floor => rejected).
@@ -27,6 +36,9 @@ import hashlib
 import io
 import json
 import math
+import os
+import shutil
+import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -57,14 +69,17 @@ from src.ml.meta_labeler import (
 from src.strategy.gold_trend_pullback import GoldTrendPullback
 
 __all__ = [
+    "COMPLETE_QUARTERS",
     "MANIFEST_KEYS",
     "STRATEGY",
     "SYMBOL",
     "TRAIN_START",
+    "ArtifactExistsError",
     "ArtifactIntegrityError",
     "ModelArtifact",
     "PredictionResult",
     "build_training_set",
+    "complete_hours_h1",
     "latest_artifact_dir",
     "load_artifact",
     "load_h1_until",
@@ -95,8 +110,15 @@ MANIFEST_KEYS: Final[tuple[str, ...]] = (
 )
 
 
+COMPLETE_QUARTERS: Final[frozenset[int]] = frozenset({0, 15, 30, 45})
+
+
 class ArtifactIntegrityError(ValueError):
     """Checksum mismatch, missing file or schema violation - the artifact must not be used."""
+
+
+class ArtifactExistsError(FileExistsError):
+    """An artifact directory already exists with different content: never overwritten."""
 
 
 class PredictionResult(NamedTuple):
@@ -119,15 +141,39 @@ def _fail_closed(reason: str) -> PredictionResult:
 # --------------------------------------------------------------------------------------------
 # Data
 # --------------------------------------------------------------------------------------------
+def complete_hours_h1(m15: pd.DataFrame) -> pd.DataFrame:
+    """Resample M15 -> H1 keeping ONLY hours whose M15 minute set is exactly ``{0,15,30,45}``.
+
+    The single bar-eligibility rule shared by the live feed, artifact training, shadow
+    tracking and Challenger evaluation (an incomplete hour - a missing ``:00`` open, a missing
+    ``:15`` - is dropped everywhere, so no label is computed on a bar the live feed would
+    never deliver). :func:`src.data.resample.resample_bid_ask` itself is unchanged.
+    """
+    if m15.empty:
+        return resample_bid_ask(m15) if len(m15.columns) else m15
+    idx = pd.DatetimeIndex(m15.index)
+    if not (idx.second == 0).all() or not np.isin(idx.minute, sorted(COMPLETE_QUARTERS)).all():
+        raise ValueError("M15 timestamps must sit on exact quarter-hours")
+    if not idx.is_unique:
+        raise ValueError("M15 timestamps must be unique")
+    # Unique stamps on exact quarter-hours => 4 rows in an hour <=> minute set {0,15,30,45}.
+    per_hour = pd.Series(np.ones(len(idx), dtype=np.int64), index=idx.floor("h"))
+    sizes = per_hour.groupby(level=0).sum()
+    complete = sizes.index[(sizes == len(COMPLETE_QUARTERS)).to_numpy(dtype=bool)]
+    h1 = resample_bid_ask(m15)
+    return h1[h1.index.isin(complete)]
+
+
 def load_h1_until(symbol: str, end_exclusive: pd.Timestamp, raw_dir: Path) -> pd.DataFrame:
-    """Local H1 Bid/Ask bars strictly ``< end_exclusive``.
+    """Local COMPLETE-hour H1 Bid/Ask bars strictly ``< end_exclusive`` (see
+    :func:`complete_hours_h1`).
 
     Stage 4 is operational: the one-shot Vault exam is complete, so this production loader
     explicitly opts in to post-2024 rows up to (excluding) ``end_exclusive``.
     """
     end = pd.Timestamp(end_exclusive)
     m15 = load_bars_before(symbol, end, raw_dir=raw_dir, allow_vault_through_utc=end)
-    h1 = resample_bid_ask(m15)
+    h1 = complete_hours_h1(m15)
     h1 = h1[h1.index < end]
     if len(h1) and not h1.index.max() < end:
         raise AssertionError(f"{symbol}: H1 rows at/after {end}")
@@ -261,8 +307,6 @@ def train_and_save_artifact(
     fitted = _fit(train, cols)
     model_id = f"{STRATEGY}_lgbm_{as_of:%Y%m%dT%H%M%SZ}"
     data_cutoff = _iso(as_of - EMBARGO)
-    out_dir = out_root / model_id
-    out_dir.mkdir(parents=True, exist_ok=True)
     bundle = {
         # Identity metadata is embedded INSIDE the checksummed payload, so a manifest edit
         # (e.g. moving data_cutoff_utc) can never re-bind a model to another training window.
@@ -281,8 +325,7 @@ def train_and_save_artifact(
     buf = io.BytesIO()
     joblib.dump(bundle, buf)
     raw_bytes = buf.getvalue()
-    model_path = out_dir / MODEL_FILE
-    model_path.write_bytes(raw_bytes)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
     import lightgbm
     import sklearn
 
@@ -310,12 +353,50 @@ def train_and_save_artifact(
         "schema_version": SCHEMA_VERSION,
         "lightgbm_version": lightgbm.__version__,
         "sklearn_version": sklearn.__version__,
-        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "sha256": digest,
     }
-    tmp = out_dir / (MANIFEST_FILE + ".tmp")
-    tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(out_dir / MANIFEST_FILE)
-    return out_dir
+    return _publish(out_root, model_id, raw_bytes, manifest)
+
+
+def _publish(out_root: Path, model_id: str, raw_bytes: bytes,
+             manifest: Mapping[str, Any]) -> Path:
+    """Write into a temp sibling, fsync, then ONE atomic rename to ``{model_id}_{sha12}``."""
+    digest = str(manifest["sha256"])
+    out_root.mkdir(parents=True, exist_ok=True)
+    final = out_root / f"{model_id}_{digest[:12]}"
+    if final.exists():
+        return _reuse_identical(final, digest)
+    tmp = out_root / f".tmp-{model_id}-{uuid.uuid4().hex}"
+    tmp.mkdir()
+    try:
+        for name, data in ((MODEL_FILE, raw_bytes),
+                           (MANIFEST_FILE, (json.dumps(manifest, indent=2, sort_keys=True)
+                                            + "\n").encode("utf-8"))):
+            with (tmp / name).open("wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        try:
+            os.rename(tmp, final)  # atomic; fails if a non-empty ``final`` appeared meanwhile
+        except OSError:
+            if final.exists():
+                return _reuse_identical(final, digest)
+            raise
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+    return final
+
+
+def _reuse_identical(existing: Path, digest: str) -> Path:
+    """Content-addressed dedupe: an existing directory is re-used only if it verifies against
+    the exact same digest; otherwise it is refused (never overwritten in place)."""
+    try:
+        load_artifact(existing, expected_sha256=digest)
+    except ArtifactIntegrityError as exc:
+        raise ArtifactExistsError(
+            f"refusing to overwrite existing artifact directory {existing}: {exc}") from None
+    return existing
 
 
 # --------------------------------------------------------------------------------------------
@@ -366,8 +447,13 @@ def _finite_float(manifest: Mapping[str, Any], key: str) -> float:
     return float(v)
 
 
-def load_artifact(artifact_dir: Path) -> ModelArtifact:
-    """Verify checksum + schema, then unpickle. Raises :class:`ArtifactIntegrityError`."""
+def load_artifact(artifact_dir: Path, *, expected_sha256: str | None = None) -> ModelArtifact:
+    """Verify checksum + schema, then unpickle. Raises :class:`ArtifactIntegrityError`.
+
+    ``expected_sha256``: a trusted digest recorded OUTSIDE the artifact directory (the SQLite
+    model registry). The single-read bytes must hash to it AND to the manifest's ``sha256``
+    strictly before ``joblib.load`` is ever called.
+    """
     manifest_path = artifact_dir / MANIFEST_FILE
     model_path = artifact_dir / MODEL_FILE
     if not manifest_path.is_file() or not model_path.is_file():
@@ -395,6 +481,11 @@ def load_artifact(artifact_dir: Path) -> ModelArtifact:
     if actual != expected:
         raise ArtifactIntegrityError(
             f"SHA-256 mismatch for {model_path}: {actual[:12]}.. != {expected[:12]}.."
+        )
+    if expected_sha256 is not None and actual != expected_sha256:
+        raise ArtifactIntegrityError(
+            f"SHA-256 mismatch for {model_path} vs trusted digest: {actual[:12]}.. != "
+            f"{expected_sha256[:12]}.. (artifact replaced or tampered)"
         )
     cols = manifest["feature_columns"]
     if not isinstance(cols, list) or not cols or not all(isinstance(c, str) for c in cols):

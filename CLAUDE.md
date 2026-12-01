@@ -161,7 +161,13 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 ## Stage 4: operational paper daemon (`src/macro/`, `src/execution/`)
 - **Frozen artifact** (`src/ml/model_store.py`): the exact Stage 3 recipe (`LGBM_REG`, forward-only
   monotone Platt, payoff stats) fit on isolated `gold_pullback` labels with
-  `exit_time < as_of - 24h` (no `END_OF_DATA` labels), saved as `model.joblib` + `manifest.json`.
+  `exit_time < as_of - 24h` (no `END_OF_DATA` labels), saved as `model.joblib` + `manifest.json`
+  in an immutable, content-addressed `{model_id}_{sha256[:12]}` directory published by one atomic
+  rename from a temp sibling (an existing directory is never overwritten; a byte-identical
+  re-train re-uses it only after re-verification). `load_artifact(..., expected_sha256=)` checks
+  the raw bytes against the manifest AND the trusted (registry) digest before `joblib.load`.
+  Training bars come from `load_h1_until`, which keeps only COMPLETE hours (4-of-4 M15 bars),
+  the same rule as the live feed (`complete_hours_h1`).
   `schema_version`, `model_id`, `data_cutoff_utc` and `feature_columns` are embedded INSIDE the
   payload; `load_artifact` reads the file once, verifies the SHA-256 of those bytes, unpickles
   from `BytesIO`, and requires the manifest to equal the embedded values. Prediction fails closed
@@ -217,25 +223,39 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
   the paper book, and a `RESOLVED` / `VOID` row can never be rewritten.
 - **Model registry** (`src/ml/registry.py`; tables `model_registry`, `promotion_audit_log`): one
   `CHAMPION` (partial UNIQUE index). Every artifact is verified with `load_artifact` (single-read
-  SHA-256, schema 1) BEFORE the write lock. `promote_challenger` needs a strictly newer
-  `data_cutoff_utc` and an unregistered `model_id`; it archives the champion, sets
-  `previous_champion_id`, logs `PROMOTED` and clears the drift shield atomically.
-  `rollback_to_previous_champion` restores only an `ARCHIVED` predecessor whose artifact still
-  verifies AND still hashes to its registered SHA-256; otherwise it fails closed with no change.
-  The registry never touches `halt_latched` / `kill_switch_active`.
+  SHA-256, schema 1) BEFORE the write lock; a registered artifact is always loaded with the
+  registry's recorded SHA-256 as `expected_sha256` (mismatching bytes are never unpickled).
+  `promote_challenger(..., expected_champion_id=, expected_sha256=)` re-reads the champion inside
+  `BEGIN IMMEDIATE`: if it is no longer the evaluated one it raises `StaleChampionError`
+  (`CONCURRENT_CHAMPION_CHANGED`) and writes nothing. It needs a strictly newer `data_cutoff_utc`
+  and an unregistered `model_id`; it archives the champion, sets `previous_champion_id`, logs
+  `PROMOTED` and clears the drift shield atomically. `rollback_to_previous_champion` restores only
+  an `ARCHIVED` predecessor whose artifact still verifies against its registered SHA-256;
+  otherwise it fails closed with no change. The registry never touches `halt_latched` /
+  `kill_switch_active`. `commit_bar(..., expected_model_id=)` refuses an entry scored by a model
+  that is no longer the registry `CHAMPION` (`CONCURRENT_MODEL_CHANGE`, bar re-run without the
+  entry) and always syncs `account_state.model_id` to the active champion (never backward).
 - **Challenger cycle** (`src/ml/challenger.py`, `run_challenger_cycle`; cadence 90 d or drift):
-  `eval_start = as_of − eval_days`. Train pool = isolated labels with `exit_time < eval_start −
-  24h` (bars `< eval_start` only); eval window = RESOLVED shadow labels with `eval_start <= signal
-  < as_of` whose exit bar closed by `as_of`. The Champion is scored ONLY on eval rows with
-  `signal_bar > champion.data_cutoff_utc`; both models are compared on exactly those rows
-  (approved = `meta_prob_eq >= 0.62`). Hard 4-gate contract (`PromotionConfig`, may only be
-  tightened): (1) `>= min_eval_signals` (20) scored rows and `>= min_challenger_trades` (5)
-  approvals — zero approvals = `CHALLENGER_NO_SKILL_COLLAPSE`; (2) Challenger artifact verifies
-  and the deployable cutoff `as_of − 24h` is strictly newer than the Champion's; (3) Brier
-  `<= champion + 0.005` and approved `AvgR >= champion AvgR` with `AvgR > 0`; (4) 5,000-path
-  MAE-aware MC (block 3, seed 42) `P(8 % halt) <= 1.0 %`. All pass (and not `--dry-run`) ⇒ train
-  the deployable on `exit_time < as_of − 24h`, re-verify, promote atomically; else log
-  `REJECTED` with every failed gate. A dry run writes nothing to the registry.
+  `eval_start = as_of − eval_days` (default **60**). Train pool = isolated labels with
+  `exit_time < eval_start − 24h` (complete-hour bars `< eval_start` only); eval window = RESOLVED
+  shadow labels with `eval_start <= signal < as_of` whose exit bar closed by `as_of`. BEFORE any
+  training, the Challenger cutoff `eval_start − 24h` must be strictly later than the Champion's
+  `data_cutoff_utc`, else `NO_NEW_TRAINING_DATA` (no tie-by-construction). The Challenger is
+  trained ONCE; **the exact evaluated artifact (bound by its SHA-256) is what gets promoted** —
+  there is no second, unvalidated refit. A row counts toward the gates only if its logged feature
+  vector is complete and finite AND both models produced a valid prediction (and it is after the
+  Champion's cutoff); both models are compared on exactly that intersection (approved =
+  `meta_prob_eq >= 0.62`). Hard 4-gate contract (`PromotionConfig`, may only be tightened; the
+  floors `min_eval_signals >= 20` and `min_challenger_trades >= 5` are enforced in
+  `__post_init__` and by the CLI): (1) `>= 20` scored rows and `>= 5` Challenger approvals — zero
+  approvals = `CHALLENGER_NO_SKILL_COLLAPSE`; (2) Challenger artifact verifies and its cutoff is
+  strictly newer than the Champion's; (3) Brier `<= champion + 0.005` and approved `AvgR >=
+  champion AvgR` with `AvgR > 0`; (4) 5,000-path MAE-aware MC (block 3, seed 42) `P(8 % halt) <=
+  1.0 %`. All pass (and not dry run) ⇒ promote that artifact atomically against the evaluated
+  champion; else log `REJECTED` with every failed gate. `--dry-run` trains in a
+  `TemporaryDirectory` (removed before returning) and opens SQLite READ-ONLY (`mode=ro`): zero
+  files, zero rows, no cadence marker; an empty registry uses `--artifact` as an in-memory,
+  verified baseline (never registered).
 - **Drift auto-shield** (`account_state.shadow_only_mode` / `shadow_only_reason`): with
   `PaperBroker(drift_auto_shield=True)` (the daemon), the Stage 4 watchdog rule — last 10 closed
   trades since the shield's last reset average `< −0.35R`, or drawdown since that reset `> 5 %` —
@@ -245,6 +265,14 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
   only by a promotion or an authorised `/resume` without halt / kill (`reset_drift_shield`: epoch
   +1, shield peak = last mark, new trade window). The shield is OFF by default so research
   replays keep exact engine parity.
+- **Concurrency & isolation (Stage 5.1):** whenever a position would still be open after a bar,
+  `commit_bar` re-reads `kill_switch_active` / `kill_requested_at_utc` under the write lock; a
+  `/kill` committed mid-evaluation that requires flattening on THIS bar aborts the commit (no
+  `last_processed_bar_utc` advance) and the broker re-runs the bar from fresh state, flattening
+  on the exact bar (up to 3 attempts; a still-contended bar stops processing, never skipped).
+  `run-once`'s auto-retrain (due check, attempt marker, training, promotion, alerts) runs AFTER
+  the bar commit inside one `try/except Exception` and a `--retrain-timeout-seconds` (default 120)
+  SIGALRM deadline (`RETRAIN_TIMEOUT` / `RETRAIN_FAILED` are logged; `run-once` still exits 0).
 - **Telegram** `/model` (champion id, cutoff, SHA prefix, shield state, resolved shadow count,
   last audit decision) and `/rollback` (`TELEGRAM_ROLLBACK`; refused cleanly if none / tampered)
   use the same private-chat-only auth and the single command + offset transaction.

@@ -67,6 +67,7 @@ __all__ = [
 ]
 
 SCHEMA_VERSION: Final[int] = 1
+_H1: Final[pd.Timedelta] = pd.Timedelta(hours=1)
 
 _SCHEMA: Final[str] = """
 CREATE TABLE IF NOT EXISTS account_state (
@@ -468,8 +469,18 @@ def _opt_float(x: float | None) -> float | None:
 class SQLiteStateStore:
     """Single-writer state store. Every public mutation is one atomic transaction."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+        """``read_only=True`` opens an existing DB with ``mode=ro``: SQLite itself refuses every
+        write (``check-retrain --dry-run`` relies on this for its zero-write guarantee)."""
         self.path = path
+        self.read_only = read_only
+        if read_only:
+            if not path.is_file():
+                raise FileNotFoundError(f"no state DB at {path}")
+            self._conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True,
+                                         isolation_level=None, timeout=30.0)
+            self._conn.row_factory = sqlite3.Row
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path), isolation_level=None, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
@@ -755,6 +766,7 @@ class SQLiteStateStore:
         closed: Sequence[ClosedTrade],
         audit: AuditRecord,
         shadow: Sequence[ShadowSignal] = (),
+        expected_model_id: str | None = None,
     ) -> CommitResult:
         """Persist one processed bar atomically.
 
@@ -768,6 +780,19 @@ class SQLiteStateStore:
         transaction (a final ``RESOLVED`` / ``VOID`` row is never rewritten). The drift shield
         (``account.shadow_only_mode``) is only ever *set* here, and only if
         ``account.shield_epoch`` is still the stored epoch.
+
+        Stage 5.1 in-lock re-checks (each returns a ``blocked_flag`` with NOTHING written; the
+        broker re-runs the bar from fresh state):
+
+        * ``CONCURRENT_MODEL_CHANGE`` - the bar opens a position but ``model_registry``'s active
+          ``CHAMPION`` is no longer ``expected_model_id`` (a promotion / rollback landed while
+          the bar was scored by the old model).
+        * ``kill_switch_active`` - a position will still be open after this bar, yet a ``/kill``
+          committed concurrently requires flattening it on THIS bar (requested before the bar's
+          end) and the evaluated bar did not.
+
+        ``account_state.model_id`` is always synced to the active ``CHAMPION`` when one exists
+        (never written backward with a stale id).
         """
         bar = audit.bar_utc
         if account.last_processed_bar_utc is None or account.last_processed_bar_utc != bar:
@@ -789,8 +814,25 @@ class SQLiteStateStore:
                 for name, value in zip(names, flags, strict=True):
                     if value:
                         return CommitResult(False, blocked_flag=name)  # nothing written
+                champ = c.execute(
+                    "SELECT model_id FROM model_registry WHERE role = 'CHAMPION'").fetchone()
+                if champ is not None and champ[0] != expected_model_id:
+                    return CommitResult(False, blocked_flag="CONCURRENT_MODEL_CHANGE")
             opened_keys = {p.position_key for p in opened}
             closed_keys = {t.position.position_key for t in closed}
+            surviving = [k for (k,) in c.execute("SELECT position_key FROM open_positions")
+                         if k not in closed_keys]
+            surviving += [k for k in opened_keys if k not in closed_keys]
+            if surviving:
+                # A /kill committed while this bar was evaluated: if it must flatten on THIS
+                # bar and the evaluation left a position open, refuse the commit.
+                kill = c.execute(
+                    "SELECT kill_switch_active, kill_requested_at_utc FROM account_state "
+                    "WHERE id = 1").fetchone()
+                if kill[0]:
+                    req = None if kill[1] is None else parse_utc(kill[1])
+                    if req is None or req < bar + _H1:
+                        return CommitResult(False, blocked_flag="kill_switch_active")
             for t in closed:
                 p = t.position
                 if p.position_key not in opened_keys:  # opened in an earlier bar
@@ -833,7 +875,8 @@ class SQLiteStateStore:
                 "UPDATE account_state SET equity = ?, peak_equity = ?, daily_start_equity = ?, "
                 "last_close_equity = ?, last_utc_date = ?, consecutive_losses = ?, "
                 "pause_until_utc_date = ?, halt_latched = MAX(halt_latched, ?), "
-                "last_processed_bar_utc = ?, model_id = COALESCE(?, model_id), "
+                "last_processed_bar_utc = ?, model_id = COALESCE((SELECT model_id FROM "
+                "model_registry WHERE role = 'CHAMPION'), ?, model_id), "
                 # reason first: SQLite evaluates every SET expression against the OLD row
                 "shadow_only_reason = CASE WHEN shadow_only_mode = 1 THEN shadow_only_reason "
                 "WHEN shield_epoch = ? AND ? = 1 THEN ? ELSE shadow_only_reason END, "
