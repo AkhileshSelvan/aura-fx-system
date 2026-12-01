@@ -14,9 +14,14 @@ Commands (handled by :class:`CommandController`, transport-independent and unit-
 * ``/status``    equity, drawdown %, mode, pause / kill / halt state, last bar, model id
 * ``/positions`` open trade details, or ``flat``
 * ``/pause``     ``manual_paused = True`` (open trades keep being managed to their exits)
-* ``/resume``    clears ``manual_paused`` ONLY - it can never clear the permanent 8 %
-                 ``halt_latched`` or an active ``/kill``
+* ``/resume``    clears ``manual_paused``; if neither ``halt_latched`` nor ``kill_switch_active``
+                 is set it also clears the Stage 5 drift shield (``shadow_only_mode``). It can
+                 never clear the permanent 8 % ``halt_latched`` or an active ``/kill``
 * ``/kill``      ``kill_switch_active = True``: no new entries; the next processed bar flattens
+* ``/model``     active Champion (id, data cutoff, SHA-256 prefix), ``shadow_only_mode``,
+                 resolved shadow-signal count and the last promotion-audit decision
+* ``/rollback``  restore the previous Champion (artifact re-verified on disk first; fails closed
+                 if none / missing / tampered). Never touches ``halt_latched`` or ``/kill``
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from datetime import UTC, datetime
 from typing import Any, Final, Protocol
 
 from src.execution.state import SQLiteStateStore
+from src.ml.registry import ModelRegistry, RegistryError
 
 __all__ = [
     "ENV_CHAT_ID",
@@ -135,7 +141,23 @@ class CommandController:
                     "Manual pause cleared, but trading stays BLOCKED: "
                     f"{self._state_line()}. /resume cannot override the 8% halt or /kill."
                 )
+            if a.shadow_only_mode:
+                self.store.reset_drift_shield(conn=conn)
+                return ("RESUMED: drift shield cleared (shadow-only mode OFF, drift window "
+                        "re-armed); entries allowed (every firewall rule still applies).")
             return "RESUMED: entries allowed (every firewall rule still applies)."
+        if cmd == "/model":
+            return self._model()
+        if cmd == "/rollback":
+            try:
+                restored = ModelRegistry(self.store).rollback_to_previous_champion(
+                    "TELEGRAM_ROLLBACK", now_utc=sent_at_utc or datetime.now(UTC), conn=conn)
+            except RegistryError as exc:
+                return f"ROLLBACK REFUSED (fail-closed, nothing changed): {exc}"
+            return (f"ROLLBACK DONE: active Champion is now {restored.model_id} (data cutoff "
+                    f"{restored.data_cutoff_utc:%Y-%m-%d %H:%M}Z, sha256 "
+                    f"{restored.sha256[:12]}..). Halt latch and /kill are unchanged: "
+                    f"{self._state_line()}.")
         if cmd == "/kill":
             at = sent_at_utc or datetime.now(UTC)
             self.store.activate_kill_switch(at, conn=conn)
@@ -144,7 +166,8 @@ class CommandController:
                 "flattened at the first bar at/after that time; no new entries."
             )
         if cmd.startswith("/"):
-            return "Unknown command. Use /status /positions /pause /resume /kill"
+            return ("Unknown command. Use /status /positions /pause /resume /kill /model "
+                    "/rollback")
         return None
 
     def _state_line(self) -> str:
@@ -156,7 +179,32 @@ class CommandController:
             flags.append("KILL_SWITCH")
         if a.manual_paused:
             flags.append("PAUSED")
+        if a.shadow_only_mode:
+            flags.append("SHADOW_ONLY(drift)")
         return ", ".join(flags) if flags else "ACTIVE"
+
+    def _model(self) -> str:
+        reg = ModelRegistry(self.store)
+        a = self.store.load_account()
+        try:
+            champ = reg.champion()
+        except RegistryError as exc:
+            champ, err = None, str(exc)
+        else:
+            err = "registry empty"
+        resolved = self.store.shadow_counts().get("RESOLVED", 0)
+        last = reg.audit_log(limit=1)
+        last_line = (f"{last[0].decision.value} {last[0].timestamp_utc:%Y-%m-%d %H:%M}Z: "
+                     f"{last[0].reason[:160]}" if last else "-")
+        shield = f"ON ({a.shadow_only_reason})" if a.shadow_only_mode else "OFF"
+        if champ is None:
+            head = f"Champion: NONE ({err})"
+        else:
+            head = (f"Champion: {champ.model_id}\n"
+                    f"data cutoff {champ.data_cutoff_utc:%Y-%m-%d %H:%M}Z | sha256 "
+                    f"{champ.sha256[:12]}.. | previous {champ.previous_champion_id or '-'}")
+        return (f"{head}\nshadow_only_mode: {shield}\n"
+                f"resolved shadow signals: {resolved}\nlast promotion audit: {last_line}")
 
     def _status(self) -> str:
         a = self.store.load_account()

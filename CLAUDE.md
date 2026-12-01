@@ -194,8 +194,60 @@ No PR, agent, config file, CLI flag, or "temporary override" may relax them.
 - **Telegram** (`src/execution/telegram_bot.py`): env-only config (`AURA_TELEGRAM_BOT_TOKEN`,
   `AURA_TELEGRAM_CHAT_ID`, else `NullNotifier`); commands accepted ONLY in a private chat whose
   `chat.id` AND sender `from.id` equal that id. Each command and its update offset commit in one
-  SQLite transaction (no replay after a crash). `/resume` clears `manual_paused` only — never
-  `halt_latched` or `kill_switch_active`.
+  SQLite transaction (no replay after a crash). `/resume` clears `manual_paused` (and, Stage 5,
+  `shadow_only_mode` when neither halt nor kill is set) — never `halt_latched` or
+  `kill_switch_active`.
+
+## Stage 5: safe champion–challenger self-improvement (frozen firewall + frozen recipe)
+- **Frozen files (never edited by self-improvement):** `src/risk/firewall.py`,
+  `src/strategy/gold_trend_pullback.py`, `src/ml/features.py`, `src/ml/meta_labeler.py`,
+  `src/backtest/engine.py`. A Challenger is ONLY `model_store.train_and_save_artifact` on a newer
+  data window (`LGBM_REG` + forward-only monotone Platt + payoff stats); every order still passes
+  `RiskFirewall.evaluate` and the ML layer still only emits `meta_prob_eq`.
+- **Counterfactual shadow tracker** (`src/execution/shadow_tracker.py`, table `shadow_signals`,
+  `signal_bar_utc` UNIQUE): EVERY raw `gold_pullback` candidate (approved, ML-rejected,
+  news / pause / overlap-blocked, or shadow-only) is registered at its signal bar
+  (`PENDING_FILL`, with features + the champion's `meta_prob_eq` / `p_win`), filled at the next
+  bar's open on an **isolated $10,000 STANDARD reference unit** (fresh portfolio, `meta_prob
+  0.80`, no news flag, $7/lot, TP 2.5R, 24 h barrier → `OPEN`) and resolved with the certified
+  exit order (open-gap SL → open-gap TP → vertical deadline → intrabar SL-first → TP →
+  `RESOLVED`; `VOID` if no contiguous next bar / the reference ticket is refused). `net_r`,
+  `mae_r`, `label_y` are bit-identical to an isolated `run_backtest` / `label_candidates` (tested).
+  Shadow rows are upserted inside the same `commit_bar` `BEGIN IMMEDIATE` transaction, never move
+  the paper book, and a `RESOLVED` / `VOID` row can never be rewritten.
+- **Model registry** (`src/ml/registry.py`; tables `model_registry`, `promotion_audit_log`): one
+  `CHAMPION` (partial UNIQUE index). Every artifact is verified with `load_artifact` (single-read
+  SHA-256, schema 1) BEFORE the write lock. `promote_challenger` needs a strictly newer
+  `data_cutoff_utc` and an unregistered `model_id`; it archives the champion, sets
+  `previous_champion_id`, logs `PROMOTED` and clears the drift shield atomically.
+  `rollback_to_previous_champion` restores only an `ARCHIVED` predecessor whose artifact still
+  verifies AND still hashes to its registered SHA-256; otherwise it fails closed with no change.
+  The registry never touches `halt_latched` / `kill_switch_active`.
+- **Challenger cycle** (`src/ml/challenger.py`, `run_challenger_cycle`; cadence 90 d or drift):
+  `eval_start = as_of − eval_days`. Train pool = isolated labels with `exit_time < eval_start −
+  24h` (bars `< eval_start` only); eval window = RESOLVED shadow labels with `eval_start <= signal
+  < as_of` whose exit bar closed by `as_of`. The Champion is scored ONLY on eval rows with
+  `signal_bar > champion.data_cutoff_utc`; both models are compared on exactly those rows
+  (approved = `meta_prob_eq >= 0.62`). Hard 4-gate contract (`PromotionConfig`, may only be
+  tightened): (1) `>= min_eval_signals` (20) scored rows and `>= min_challenger_trades` (5)
+  approvals — zero approvals = `CHALLENGER_NO_SKILL_COLLAPSE`; (2) Challenger artifact verifies
+  and the deployable cutoff `as_of − 24h` is strictly newer than the Champion's; (3) Brier
+  `<= champion + 0.005` and approved `AvgR >= champion AvgR` with `AvgR > 0`; (4) 5,000-path
+  MAE-aware MC (block 3, seed 42) `P(8 % halt) <= 1.0 %`. All pass (and not `--dry-run`) ⇒ train
+  the deployable on `exit_time < as_of − 24h`, re-verify, promote atomically; else log
+  `REJECTED` with every failed gate. A dry run writes nothing to the registry.
+- **Drift auto-shield** (`account_state.shadow_only_mode` / `shadow_only_reason`): with
+  `PaperBroker(drift_auto_shield=True)` (the daemon), the Stage 4 watchdog rule — last 10 closed
+  trades since the shield's last reset average `< −0.35R`, or drawdown since that reset `> 5 %` —
+  latches `shadow_only_mode` inside `commit_bar` (only if `shield_epoch` is unchanged) and emits
+  `DRIFT_SHADOW_ONLY`. New entries are refused (`SHADOW_ONLY_DRIFT_GUARD`, also re-checked under
+  the write lock); exits, stops, `/kill`, the 8 % latch and shadow tracking keep running. Cleared
+  only by a promotion or an authorised `/resume` without halt / kill (`reset_drift_shield`: epoch
+  +1, shield peak = last mark, new trade window). The shield is OFF by default so research
+  replays keep exact engine parity.
+- **Telegram** `/model` (champion id, cutoff, SHA prefix, shield state, resolved shadow count,
+  last audit decision) and `/rollback` (`TELEGRAM_ROLLBACK`; refused cleanly if none / tampered)
+  use the same private-chat-only auth and the single command + offset transaction.
 
 ## Layout
 ```
@@ -205,14 +257,17 @@ src/
   strategy/          # setup detection (symbolic, strictly causal: bars <= t, act at t+1 open)
   backtest/          # zero-leakage Bid/Ask engine; every entry goes through RiskFirewall
   ml/                # meta-labelling models -> meta_prob only; model_store.py = frozen artifact
+                     # registry.py (champion/challenger), challenger.py (4-gate promotion)
   execution/         # broker.py (BrokerAdapter protocol), paper_broker.py, state.py (SQLite),
                      # telegram_bot.py, feeds.py (closed-H1 bar feeds); honour tickets verbatim
+                     # shadow_tracker.py (counterfactual labels on a $10k reference unit)
   macro/             # news_guard.py: deterministic calendar/rollover -> is_news_blackout
 config/              # macro_calendar_usd.json (versioned, valid_through_utc)
 tests/
 scripts/             # entry points: run_stage2_baseline.py, ..., run_paper_daemon.py
-data/                # git-ignored: raw/, backtests/, models/ (artifacts), paper/ (live SQLite),
-                     # replay/ (scratch replay DBs), live/ (fresh Dukascopy window)
+data/                # git-ignored: raw/, backtests/, models/ (artifacts; models/challengers/),
+                     # paper/ (live SQLite), replay/ (scratch replay DBs; replay/self_improve/),
+                     # live/ (fresh Dukascopy window)
 ```
 
 ## Commands
@@ -223,5 +278,8 @@ data/                # git-ignored: raw/, backtests/, models/ (artifacts), paper
 .venv/bin/python scripts/run_paper_daemon.py train-artifact     # frozen XAUUSD artifact
 .venv/bin/python scripts/run_paper_daemon.py replay --days 90   # SQLite PaperBroker replay
 .venv/bin/python scripts/run_paper_daemon.py run-once           # launchd hourly (e.g. :05)
+.venv/bin/python scripts/run_paper_daemon.py shadow-status      # champion, shield, shadow counts
+.venv/bin/python scripts/run_paper_daemon.py check-retrain --dry-run   # Champion vs Challenger
+.venv/bin/python scripts/run_paper_daemon.py simulate-self-improve     # 2025 -> now, quarterly
 ```
 `lightgbm` on Apple Silicon needs Homebrew `libomp` (keg-only at `/opt/homebrew/opt/libomp`).

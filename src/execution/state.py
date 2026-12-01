@@ -12,6 +12,12 @@ Tables
 * ``trade_history``: closed trades with realised P&L (commission included), net R, exit reason.
 * ``decision_audit_log``: one row per processed H1 bar (``bar_utc`` PRIMARY KEY).
 * ``kv``: small operational key/values (Telegram update offset, alert de-duplication).
+* ``shadow_signals`` (Stage 5): every raw ``gold_pullback`` candidate, executed or not, tracked on
+  an isolated $10,000 reference unit until it resolves (``PENDING_FILL -> OPEN -> RESOLVED``, or
+  ``VOID`` if even the reference ticket cannot be filled). ``signal_bar_utc`` is UNIQUE and a
+  ``RESOLVED`` / ``VOID`` row can never be rewritten (the upsert is guarded by its status).
+* ``model_registry`` / ``promotion_audit_log`` (Stage 5): champion-challenger registry; a partial
+  UNIQUE index lets the database itself refuse a second ``CHAMPION`` row.
 
 Crash safety & idempotency
 --------------------------
@@ -23,16 +29,23 @@ transaction. Either all of it lands or none of it does. Re-committing a bar at o
 Operator flags (``manual_paused``, ``kill_switch_active``) are written only by
 :meth:`set_manual_paused` / :meth:`activate_kill_switch`; ``commit_bar`` never overwrites them,
 and it can only ever *set* ``halt_latched`` (``MAX(old, new)``) - nothing in this module clears it.
+
+Stage 5 drift shield: ``commit_bar`` may only *set* ``shadow_only_mode`` (``MAX``), and only if
+the shield epoch it evaluated against is still current. :meth:`reset_drift_shield` (called on a
+Challenger promotion or an authorised ``/resume`` without halt/kill) is the only way to clear it;
+it bumps ``shield_epoch``, re-bases the shield's high-water mark at the current mark and starts a
+new trade window, so a stale bar evaluation can never re-trip a freshly cleared shield.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final
 
@@ -47,6 +60,8 @@ __all__ = [
     "CommitResult",
     "PositionRecord",
     "SQLiteStateStore",
+    "ShadowSignal",
+    "ShadowStatus",
     "iso_utc",
     "parse_utc",
 ]
@@ -71,7 +86,12 @@ CREATE TABLE IF NOT EXISTS account_state (
     kill_requested_at_utc  TEXT,
     last_processed_bar_utc TEXT,
     model_id               TEXT,
-    schema_version         INTEGER NOT NULL
+    schema_version         INTEGER NOT NULL,
+    shadow_only_mode       INTEGER NOT NULL DEFAULT 0 CHECK (shadow_only_mode IN (0, 1)),
+    shadow_only_reason     TEXT,
+    shield_peak_equity     REAL,
+    drift_baseline_trade_id INTEGER NOT NULL DEFAULT 0,
+    shield_epoch           INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS open_positions (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -134,7 +154,79 @@ CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS shadow_signals (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_bar_utc        TEXT    NOT NULL UNIQUE,
+    entry_bar_utc         TEXT    NOT NULL,
+    symbol                TEXT    NOT NULL,
+    direction             INTEGER NOT NULL CHECK (direction IN (-1, 1)),
+    signal_atr            REAL    NOT NULL,
+    features_json         TEXT,
+    champion_model_id     TEXT,
+    champion_meta_prob_eq REAL,
+    champion_p_win        REAL,
+    was_executed          INTEGER NOT NULL DEFAULT 0 CHECK (was_executed IN (0, 1)),
+    status                TEXT    NOT NULL
+                          CHECK (status IN ('PENDING_FILL', 'OPEN', 'RESOLVED', 'VOID')),
+    entry_price           TEXT,
+    sl_price              TEXT,
+    tp_price              TEXT,
+    vertical_exit_utc     TEXT,
+    ref_lots              TEXT,
+    ref_risk_amount       TEXT,
+    ref_commission        TEXT,
+    ref_sl_distance       TEXT,
+    exit_bar_utc          TEXT,
+    exit_price            TEXT,
+    exit_reason           TEXT,
+    net_r                 REAL,
+    mae_r                 REAL    NOT NULL DEFAULT 0.0,
+    net_pnl_ref           TEXT,
+    label_y               INTEGER CHECK (label_y IS NULL OR label_y IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS shadow_status_idx ON shadow_signals (status);
+CREATE TABLE IF NOT EXISTS model_registry (
+    model_id             TEXT    PRIMARY KEY,
+    artifact_dir         TEXT    NOT NULL,
+    sha256               TEXT    NOT NULL,
+    data_cutoff_utc      TEXT    NOT NULL,
+    train_sample_count   INTEGER NOT NULL,
+    role                 TEXT    NOT NULL
+                         CHECK (role IN ('CHAMPION', 'CHALLENGER', 'ARCHIVED', 'ROLLED_BACK')),
+    promoted_at_utc      TEXT,
+    previous_champion_id TEXT,
+    metrics_json         TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_champion_idx ON model_registry (role)
+    WHERE role = 'CHAMPION';
+CREATE TABLE IF NOT EXISTS promotion_audit_log (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_utc       TEXT    NOT NULL,
+    challenger_model_id TEXT,
+    champion_model_id   TEXT,
+    decision            TEXT    NOT NULL CHECK (decision IN ('PROMOTED', 'REJECTED', 'ROLLBACK')),
+    reason              TEXT    NOT NULL,
+    metrics_diff_json   TEXT
+);
 """
+
+#: Forward migrations for databases created by an earlier stage (column -> DDL suffix).
+_ACCOUNT_MIGRATIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("kill_requested_at_utc", "TEXT"),
+    ("shadow_only_mode",
+     "INTEGER NOT NULL DEFAULT 0 CHECK (shadow_only_mode IN (0, 1))"),
+    ("shadow_only_reason", "TEXT"),
+    ("shield_peak_equity", "REAL"),
+    ("drift_baseline_trade_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("shield_epoch", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+class ShadowStatus(StrEnum):
+    PENDING_FILL = "PENDING_FILL"  # signal bar closed; reference fill at the next bar's open
+    OPEN = "OPEN"  # reference trade live (isolated $10,000 unit)
+    RESOLVED = "RESOLVED"  # exit known: net_r / mae_r / label_y final (immutable)
+    VOID = "VOID"  # the reference ticket itself could not be filled (no label, immutable)
 
 
 def iso_utc(ts: datetime | pd.Timestamp) -> str:
@@ -169,6 +261,14 @@ class AccountState:
     last_processed_bar_utc: pd.Timestamp | None
     model_id: str | None
     kill_requested_at_utc: pd.Timestamp | None = None
+    #: Stage 5 drift auto-shield: entries blocked (exits, stops, /kill, shadow tracking go on).
+    shadow_only_mode: bool = False
+    shadow_only_reason: str | None = None
+    #: Shield high-water mark since its last reset (``None`` => the account's own peak).
+    shield_peak_equity: float | None = None
+    #: The drift trade window only counts trades with ``trade_history.id`` above this.
+    drift_baseline_trade_id: int = 0
+    shield_epoch: int = 0
 
     def drawdown_pct(self, equity: float | None = None) -> float:
         eq = self.last_close_equity if equity is None else equity
@@ -223,6 +323,117 @@ class ClosedTrade:
 
 
 @dataclass(frozen=True, slots=True)
+class ShadowSignal:
+    """One counterfactual candidate on the isolated $10,000 reference unit (see shadow_tracker)."""
+
+    signal_bar_utc: pd.Timestamp
+    entry_bar_utc: pd.Timestamp  # expected fill bar (signal + 1h); the actual fill bar if OPEN
+    symbol: str
+    direction: int
+    signal_atr: float
+    status: ShadowStatus
+    features_json: str | None = None
+    champion_model_id: str | None = None
+    champion_meta_prob_eq: float | None = None
+    champion_p_win: float | None = None
+    was_executed: bool = False
+    entry_price: Decimal | None = None
+    sl_price: Decimal | None = None
+    tp_price: Decimal | None = None
+    vertical_exit_utc: pd.Timestamp | None = None
+    ref_lots: Decimal | None = None
+    ref_risk_amount: Decimal | None = None
+    ref_commission: Decimal | None = None
+    ref_sl_distance: Decimal | None = None
+    exit_bar_utc: pd.Timestamp | None = None
+    exit_price: Decimal | None = None
+    exit_reason: str | None = None
+    net_r: float | None = None
+    mae_r: float = 0.0
+    net_pnl_ref: Decimal | None = None
+    label_y: int | None = None
+
+
+_SHADOW_COLS: Final[tuple[str, ...]] = (
+    "signal_bar_utc", "entry_bar_utc", "symbol", "direction", "signal_atr", "features_json",
+    "champion_model_id", "champion_meta_prob_eq", "champion_p_win", "was_executed", "status",
+    "entry_price", "sl_price", "tp_price", "vertical_exit_utc", "ref_lots", "ref_risk_amount",
+    "ref_commission", "ref_sl_distance", "exit_bar_utc", "exit_price", "exit_reason", "net_r",
+    "mae_r", "net_pnl_ref", "label_y",
+)
+
+
+def _opt_text(x: Decimal | None) -> str | None:
+    return None if x is None else str(x)
+
+
+def _opt_iso(x: pd.Timestamp | None) -> str | None:
+    return None if x is None else iso_utc(x)
+
+
+def _opt_dec(x: str | None) -> Decimal | None:
+    return None if x is None else Decimal(x)
+
+
+def _opt_ts(x: str | None) -> pd.Timestamp | None:
+    return None if x is None else parse_utc(x)
+
+
+def _shadow_params(s: ShadowSignal) -> tuple[Any, ...]:
+    return (
+        iso_utc(s.signal_bar_utc), iso_utc(s.entry_bar_utc), s.symbol, int(s.direction),
+        float(s.signal_atr), s.features_json, s.champion_model_id,
+        _opt_float(s.champion_meta_prob_eq), _opt_float(s.champion_p_win), int(s.was_executed),
+        ShadowStatus(s.status).value, _opt_text(s.entry_price), _opt_text(s.sl_price),
+        _opt_text(s.tp_price), _opt_iso(s.vertical_exit_utc), _opt_text(s.ref_lots),
+        _opt_text(s.ref_risk_amount), _opt_text(s.ref_commission), _opt_text(s.ref_sl_distance),
+        _opt_iso(s.exit_bar_utc), _opt_text(s.exit_price), s.exit_reason, _opt_float(s.net_r),
+        float(s.mae_r), _opt_text(s.net_pnl_ref), s.label_y,
+    )
+
+
+def _shadow_from_row(r: sqlite3.Row) -> ShadowSignal:
+    return ShadowSignal(
+        signal_bar_utc=parse_utc(r["signal_bar_utc"]),
+        entry_bar_utc=parse_utc(r["entry_bar_utc"]),
+        symbol=r["symbol"],
+        direction=int(r["direction"]),
+        signal_atr=float(r["signal_atr"]),
+        status=ShadowStatus(r["status"]),
+        features_json=r["features_json"],
+        champion_model_id=r["champion_model_id"],
+        champion_meta_prob_eq=r["champion_meta_prob_eq"],
+        champion_p_win=r["champion_p_win"],
+        was_executed=bool(r["was_executed"]),
+        entry_price=_opt_dec(r["entry_price"]),
+        sl_price=_opt_dec(r["sl_price"]),
+        tp_price=_opt_dec(r["tp_price"]),
+        vertical_exit_utc=_opt_ts(r["vertical_exit_utc"]),
+        ref_lots=_opt_dec(r["ref_lots"]),
+        ref_risk_amount=_opt_dec(r["ref_risk_amount"]),
+        ref_commission=_opt_dec(r["ref_commission"]),
+        ref_sl_distance=_opt_dec(r["ref_sl_distance"]),
+        exit_bar_utc=_opt_ts(r["exit_bar_utc"]),
+        exit_price=_opt_dec(r["exit_price"]),
+        exit_reason=r["exit_reason"],
+        net_r=r["net_r"],
+        mae_r=float(r["mae_r"]),
+        net_pnl_ref=_opt_dec(r["net_pnl_ref"]),
+        label_y=None if r["label_y"] is None else int(r["label_y"]),
+    )
+
+
+_SHADOW_UPSERT: Final[str] = (
+    f"INSERT INTO shadow_signals ({', '.join(_SHADOW_COLS)}) "
+    f"VALUES ({', '.join('?' for _ in _SHADOW_COLS)}) "
+    "ON CONFLICT(signal_bar_utc) DO UPDATE SET "
+    + ", ".join(f"{c} = excluded.{c}" for c in _SHADOW_COLS if c != "signal_bar_utc")
+    # a RESOLVED / VOID label is final: it can never be rewritten
+    + " WHERE shadow_signals.status IN ('PENDING_FILL', 'OPEN')"
+)
+
+
+@dataclass(frozen=True, slots=True)
 class AuditRecord:
     bar_utc: pd.Timestamp
     symbol: str
@@ -267,8 +478,9 @@ class SQLiteStateStore:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(account_state)")}
-        if "kill_requested_at_utc" not in cols:  # forward migration of pre-fix databases
-            self._conn.execute("ALTER TABLE account_state ADD COLUMN kill_requested_at_utc TEXT")
+        for name, ddl in _ACCOUNT_MIGRATIONS:  # forward migration of earlier-stage databases
+            if name not in cols:
+                self._conn.execute(f"ALTER TABLE account_state ADD COLUMN {name} {ddl}")
 
     def close(self) -> None:
         self._conn.close()
@@ -289,6 +501,16 @@ class SQLiteStateStore:
             conn.execute("ROLLBACK")
             raise
         conn.execute("COMMIT")
+
+    @contextmanager
+    def transaction(self, conn: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection]:
+        """Public ``BEGIN IMMEDIATE`` transaction (or join the caller's ``conn``)."""
+        with self._maybe_tx(conn) as c:
+            yield c
+
+    def query(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        """Read-only helper (sees the caller's open transaction on this connection)."""
+        return self._conn.execute(sql, tuple(params)).fetchall()
 
     # ---- account --------------------------------------------------------------------------
     def is_initialized(self) -> bool:
@@ -350,6 +572,13 @@ class SQLiteStateStore:
                 if row["kill_requested_at_utc"]
                 else None
             ),
+            shadow_only_mode=bool(row["shadow_only_mode"]),
+            shadow_only_reason=row["shadow_only_reason"],
+            shield_peak_equity=(
+                None if row["shield_peak_equity"] is None else float(row["shield_peak_equity"])
+            ),
+            drift_baseline_trade_id=int(row["drift_baseline_trade_id"]),
+            shield_epoch=int(row["shield_epoch"]),
         )
 
     def set_model_id(self, model_id: str) -> None:
@@ -386,6 +615,23 @@ class SQLiteStateStore:
                 "UPDATE account_state SET kill_switch_active = 1, kill_requested_at_utc = "
                 "COALESCE(kill_requested_at_utc, ?) WHERE id = 1",
                 (at,),
+            )
+
+    def reset_drift_shield(self, *, conn: sqlite3.Connection | None = None) -> None:
+        """Clear ``shadow_only_mode`` and re-arm the drift shield from the current state.
+
+        Called ONLY on a Challenger promotion or an authorised ``/resume`` (which itself refuses
+        while ``halt_latched`` / ``kill_switch_active`` is set). Never touches either of those.
+        The shield's high-water mark restarts at the last close mark, its trade window starts
+        after the newest closed trade, and ``shield_epoch`` is bumped so a bar evaluated against
+        the old epoch cannot re-trip it.
+        """
+        with self._maybe_tx(conn) as c:
+            c.execute(
+                "UPDATE account_state SET shadow_only_mode = 0, shadow_only_reason = NULL, "
+                "shield_peak_equity = CAST(last_close_equity AS REAL), "
+                "drift_baseline_trade_id = (SELECT COALESCE(MAX(id), 0) FROM trade_history), "
+                "shield_epoch = shield_epoch + 1 WHERE id = 1"
             )
 
     @contextmanager
@@ -446,9 +692,10 @@ class SQLiteStateStore:
         rows = self._conn.execute("SELECT * FROM trade_history ORDER BY id").fetchall()
         return [dict(r) for r in rows]
 
-    def recent_net_r(self, n: int) -> list[float]:
+    def recent_net_r(self, n: int, *, after_id: int = 0) -> list[float]:
+        """Newest first: the last ``n`` closed trades with ``trade_history.id > after_id``."""
         rows = self._conn.execute(
-            "SELECT net_r FROM trade_history ORDER BY id DESC LIMIT ?", (n,)
+            "SELECT net_r FROM trade_history WHERE id > ? ORDER BY id DESC LIMIT ?", (after_id, n)
         ).fetchall()
         return [float(r[0]) for r in rows]
 
@@ -457,9 +704,34 @@ class SQLiteStateStore:
         return [dict(r) for r in rows]
 
     def count(self, table: str) -> int:
-        if table not in {"open_positions", "trade_history", "decision_audit_log", "kv"}:
+        if table not in {"open_positions", "trade_history", "decision_audit_log", "kv",
+                         "shadow_signals", "model_registry", "promotion_audit_log"}:
             raise ValueError(f"unknown table {table!r}")
         return int(self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    # ---- shadow signals (Stage 5) ---------------------------------------------------------
+    def load_shadow_signals(
+        self, statuses: Iterable[ShadowStatus] | None = None
+    ) -> list[ShadowSignal]:
+        """Shadow rows ordered by signal bar (optionally filtered by status)."""
+        if statuses is None:
+            rows = self._conn.execute(
+                "SELECT * FROM shadow_signals ORDER BY signal_bar_utc").fetchall()
+        else:
+            wanted = [ShadowStatus(s).value for s in statuses]
+            marks = ", ".join("?" for _ in wanted)
+            rows = self._conn.execute(
+                f"SELECT * FROM shadow_signals WHERE status IN ({marks}) "
+                "ORDER BY signal_bar_utc", wanted).fetchall()
+        return [_shadow_from_row(r) for r in rows]
+
+    def shadow_counts(self) -> dict[str, int]:
+        out = {s.value: 0 for s in ShadowStatus}
+        for status, n in self._conn.execute(
+            "SELECT status, COUNT(*) FROM shadow_signals GROUP BY status"
+        ):
+            out[str(status)] = int(n)
+        return out
 
     # ---- kv -------------------------------------------------------------------------------
     def kv_get(self, key: str) -> str | None:
@@ -482,6 +754,7 @@ class SQLiteStateStore:
         opened: Sequence[PositionRecord],
         closed: Sequence[ClosedTrade],
         audit: AuditRecord,
+        shadow: Sequence[ShadowSignal] = (),
     ) -> CommitResult:
         """Persist one processed bar atomically.
 
@@ -490,6 +763,11 @@ class SQLiteStateStore:
         a position but ``kill_switch_active`` / ``halt_latched`` / ``manual_paused`` is now set
         (flipped concurrently while the bar was evaluated), NOTHING is written and the result
         carries ``blocked_flag`` - the caller re-evaluates the bar with the entry blocked.
+
+        ``shadow``: the bar's new / advanced counterfactual rows, upserted in the SAME
+        transaction (a final ``RESOLVED`` / ``VOID`` row is never rewritten). The drift shield
+        (``account.shadow_only_mode``) is only ever *set* here, and only if
+        ``account.shield_epoch`` is still the stored epoch.
         """
         bar = audit.bar_utc
         if account.last_processed_bar_utc is None or account.last_processed_bar_utc != bar:
@@ -504,13 +782,11 @@ class SQLiteStateStore:
             if last is not None and parse_utc(last) >= bar:
                 return CommitResult(False)  # idempotent: already committed
             if opened:
+                names = ("kill_switch_active", "halt_latched", "manual_paused", "shadow_only_mode")
                 flags = c.execute(
-                    "SELECT kill_switch_active, halt_latched, manual_paused FROM account_state "
-                    "WHERE id = 1"
+                    f"SELECT {', '.join(names)} FROM account_state WHERE id = 1"
                 ).fetchone()
-                for name, value in zip(
-                    ("kill_switch_active", "halt_latched", "manual_paused"), flags, strict=True
-                ):
+                for name, value in zip(names, flags, strict=True):
                     if value:
                         return CommitResult(False, blocked_flag=name)  # nothing written
             opened_keys = {p.position_key for p in opened}
@@ -557,7 +833,14 @@ class SQLiteStateStore:
                 "UPDATE account_state SET equity = ?, peak_equity = ?, daily_start_equity = ?, "
                 "last_close_equity = ?, last_utc_date = ?, consecutive_losses = ?, "
                 "pause_until_utc_date = ?, halt_latched = MAX(halt_latched, ?), "
-                "last_processed_bar_utc = ?, model_id = COALESCE(?, model_id) WHERE id = 1",
+                "last_processed_bar_utc = ?, model_id = COALESCE(?, model_id), "
+                # reason first: SQLite evaluates every SET expression against the OLD row
+                "shadow_only_reason = CASE WHEN shadow_only_mode = 1 THEN shadow_only_reason "
+                "WHEN shield_epoch = ? AND ? = 1 THEN ? ELSE shadow_only_reason END, "
+                "shadow_only_mode = CASE WHEN shield_epoch = ? THEN MAX(shadow_only_mode, ?) "
+                "ELSE shadow_only_mode END, "
+                "shield_peak_equity = CASE WHEN shield_peak_equity IS NULL THEN NULL "
+                "ELSE MAX(shield_peak_equity, ?) END WHERE id = 1",
                 (
                     str(account.equity), repr(account.peak_equity),
                     repr(account.daily_start_equity), repr(account.last_close_equity),
@@ -566,8 +849,14 @@ class SQLiteStateStore:
                     (account.pause_until_utc_date.isoformat()
                      if account.pause_until_utc_date else None),
                     int(account.halt_latched), iso_utc(bar), account.model_id,
+                    account.shield_epoch, int(account.shadow_only_mode),
+                    account.shadow_only_reason,
+                    account.shield_epoch, int(account.shadow_only_mode),
+                    account.last_close_equity,
                 ),
             )
+            for sig in shadow:
+                c.execute(_SHADOW_UPSERT, _shadow_params(sig))
             c.execute(
                 "INSERT INTO decision_audit_log (bar_utc, symbol, signal_bar_utc, signal, "
                 "decision, reason, meta_prob_eq, p_win, pred_er, is_news_blackout, news_reason, "

@@ -17,8 +17,20 @@ the broker does, in this exact order (mirroring :mod:`src.backtest.engine`, ``FU
 3. Intrabar High/Low, worst case first: SL, then TP.
 4. Bar-close mark-to-market; the continuous 8 % drawdown latch (``halt_latched``) is evaluated
    on every mark (entries, exits, closes) against ``max(peak, daily_start)``.
-5. ONE atomic SQLite commit (positions, trade history, account row, audit row,
+5. Stage 5 counterfactual shadow tracking (:mod:`src.execution.shadow_tracker`): every raw
+   candidate - executed or not - is advanced on an isolated $10,000 reference unit with the
+   same exit order, so it gets an unbiased label without touching the paper book.
+6. Stage 5 drift auto-shield (``drift_auto_shield=True``, used by the daemon): if the last 10
+   closed trades since the shield's last reset average ``< -0.35R`` or the drawdown since that
+   reset exceeds 5 %, ``shadow_only_mode`` is latched in the same commit (``DRIFT_SHADOW_ONLY``
+   alert). New entries are then refused (``SHADOW_ONLY_DRIFT_GUARD``) while exits, stops,
+   ``/kill``, the 8 % latch and shadow tracking keep running.
+7. ONE atomic SQLite commit (positions, trade history, account row, audit row, shadow rows,
    ``last_processed_bar_utc``). Re-processing an already committed bar is a strict no-op.
+
+The drift shield is OFF by default so research replays keep exact trade-for-trade parity with
+the certified engine (which has no such overlay); shadow tracking is always on and never moves
+the paper account.
 
 Strategy frame and features are computed once over the supplied history: both are strictly
 causal (Stage 3 causality audit), so row ``i`` is identical to an incremental computation.
@@ -47,12 +59,15 @@ import pandas as pd
 from src.backtest.engine import account_scaling
 from src.data.dukascopy_loader import INSTRUMENTS, InstrumentSpec
 from src.execution.broker import AccountSnapshot, BarFeed, BrokerEvent, MetaPredictor, NewsOracle
+from src.execution.shadow_tracker import ShadowBar, ShadowTracker
 from src.execution.state import (
     AccountState,
     AuditRecord,
     ClosedTrade,
     CommitResult,
     PositionRecord,
+    ShadowSignal,
+    ShadowStatus,
     SQLiteStateStore,
 )
 from src.ml.features import PARTNER, build_features
@@ -70,10 +85,16 @@ from src.strategy.gold_trend_pullback import GoldTrendPullback
 
 __all__ = [
     "DEFAULT_COMMISSION_PER_LOT",
+    "DRIFT_LOOKBACK",
+    "DRIFT_MAX_DD_PCT",
+    "DRIFT_MIN_AVG_R",
+    "DriftStatus",
     "HealthReport",
     "PaperBroker",
     "ProcessReport",
+    "evaluate_drift",
     "paper_risk_config",
+    "shield_status",
 ]
 
 DEFAULT_COMMISSION_PER_LOT: Final[float] = 7.0  # USD round-turn per standard lot (ECN)
@@ -98,6 +119,43 @@ def _d(x: float) -> Decimal:
     return Decimal(str(x))
 
 
+@dataclass(frozen=True, slots=True)
+class DriftStatus:
+    """Drift-shield verdict: ``tripped`` iff 10-trade avg < -0.35R or shield DD > 5 %."""
+
+    tripped: bool
+    reason: str | None
+    recent_trades: int
+    recent_avg_r: float
+    shield_drawdown_pct: float
+
+
+def evaluate_drift(recent_net_r: Sequence[float], shield_drawdown_pct: float) -> DriftStatus:
+    """Pure Stage 4 watchdog rule, reused by the Stage 5 auto-shield (newest trade first)."""
+    window = list(recent_net_r)[:DRIFT_LOOKBACK]
+    avg = float(np.mean(window)) if window else math.nan
+    reasons: list[str] = []
+    if len(window) >= DRIFT_LOOKBACK and avg < DRIFT_MIN_AVG_R:
+        reasons.append(f"last {len(window)} trades avg {avg:+.3f}R < {DRIFT_MIN_AVG_R:+.2f}R")
+    if shield_drawdown_pct > DRIFT_MAX_DD_PCT:
+        reasons.append(f"drawdown {shield_drawdown_pct:.2f}% > {DRIFT_MAX_DD_PCT:.1f}%")
+    return DriftStatus(bool(reasons), "; ".join(reasons) or None, len(window), avg,
+                       shield_drawdown_pct)
+
+
+def shield_status(store: SQLiteStateStore) -> DriftStatus:
+    """Drift-shield measure from the committed state (trades / marks since the last reset)."""
+    acct = store.load_account()
+    recent = store.recent_net_r(DRIFT_LOOKBACK, after_id=acct.drift_baseline_trade_id)
+    eq = acct.last_close_equity
+    if acct.shield_peak_equity is None:
+        dd = acct.drawdown_pct()
+    else:
+        eff = max(acct.shield_peak_equity, eq)
+        dd = (eff - eq) / eff * 100.0 if eff > 0 else 0.0
+    return evaluate_drift(recent, dd)
+
+
 @dataclass(slots=True)
 class ProcessReport:
     bars_processed: int = 0
@@ -109,6 +167,11 @@ class ProcessReport:
     close_marks: list[float] = field(default_factory=list)
     concurrent_blocks: int = 0
     entry_block_reason: str | None = None
+    shadow_registered: int = 0
+    shadow_filled: int = 0
+    shadow_resolved: int = 0
+    shadow_void: int = 0
+    drift_trips: int = 0
 
     @property
     def approved(self) -> int:
@@ -138,6 +201,8 @@ class _BarInputs:
     feature_row: Mapping[str, float] | None
     entry_block: str | None
     wall_clock: pd.Timestamp | None
+    #: Features of bar ``j`` itself (bar ``j`` as a potential signal bar for shadow tracking).
+    shadow_row: Mapping[str, float] | None = None
 
 
 @dataclass(slots=True)
@@ -169,6 +234,7 @@ class PaperBroker:
         model_id: str | None = None,
         max_entry_lag_minutes: int | None = None,
         artifact_cutoff_utc: pd.Timestamp | None = None,
+        drift_auto_shield: bool = False,
     ) -> None:
         """``predictor=None`` => management-only mode (exits, /kill, 8 % latch; zero entries).
 
@@ -176,6 +242,9 @@ class PaperBroker:
         ``run-once`` uses 90 so a catch-up after sleep never enters on stale bars.
         ``artifact_cutoff_utc`` defaults to the predictor's ``data_cutoff_utc`` (if any): a
         signal bar at or before it is never scored (``ARTIFACT_CUTOFF_CONFLICT``).
+        ``drift_auto_shield``: latch ``shadow_only_mode`` when the drift watchdog trips (the
+        daemon enables it; ``False`` keeps exact parity with the certified engine). An already
+        latched ``shadow_only_mode`` blocks entries either way.
         """
         self.store = store
         self.predictor = predictor
@@ -193,6 +262,7 @@ class PaperBroker:
         self.news = news_guard
         self.feed = feed
         self.model_id = model_id
+        self.drift_auto_shield = drift_auto_shield
         self.strategy = GoldTrendPullback()
         self.symbol = self.strategy.symbol
         self.partner = PARTNER[self.symbol]
@@ -205,6 +275,7 @@ class PaperBroker:
         self.pip_value = _d(pip_value)
         self.commission_f = commission_per_lot * commission_factor
         self.usd_beta = USD_BETA_MAP[self.symbol]
+        self.shadow = ShadowTracker(self.symbol)
         self.max_losses = self.firewall.config.max_consecutive_losses
         self.halt_dd_pct = min(
             Decimal(str(t)) for t, s in self.firewall.config.drawdown_tiers if s == 0
@@ -216,6 +287,7 @@ class PaperBroker:
         self._closed: list[ClosedTrade] = []
         self._events: list[BrokerEvent] = []
         self._bar: pd.Timestamp | None = None
+        self._shadow_stats: Counter[str] = Counter()
 
     # ---- BrokerAdapter -------------------------------------------------------------------
     def get_account_snapshot(self) -> AccountSnapshot:
@@ -371,14 +443,21 @@ class PaperBroker:
         entry_block: str | None = None
         feat_cols: list[str] = []
         feat_values: np.ndarray | None = None
+        feat_error: str | None = None
+        if partner is not None and not partner.empty:
+            # Needed for entries AND for the shadow rows' features (even without a model).
+            try:
+                feats = build_features(gold, partner, frame, self.strategy.name)
+                feat_cols = list(feats.columns)
+                feat_values = feats.to_numpy(dtype=np.float64)
+            except Exception as exc:  # fail closed: no features => no entries this run
+                feat_error = f"feature build failed ({type(exc).__name__}: {exc})"
         if self.predictor is None:
             entry_block = "model artifact unavailable (missing or failed verification)"
         elif partner is None or partner.empty:
             entry_block = f"{self.partner} partner feed unavailable"
-        else:
-            feats = build_features(gold, partner, frame, self.strategy.name)
-            feat_cols = list(feats.columns)
-            feat_values = feats.to_numpy(dtype=np.float64)
+        elif feat_values is None:
+            entry_block = feat_error or "features unavailable"
         report.entry_block_reason = entry_block
         idx = pd.DatetimeIndex(gold.index)
         signal = frame["signal"].to_numpy(dtype=np.int64)
@@ -399,9 +478,14 @@ class PaperBroker:
                     report.bars_skipped_already_done += 1
                     continue
                 row: dict[str, float] | None = None
-                if feat_values is not None and j:
-                    row = dict(zip(feat_cols, feat_values[j - 1], strict=True))
-                ctx = _BarInputs(j, idx, signal, atr, px, row, entry_block, wall)
+                shadow_row: dict[str, float] | None = None
+                if feat_values is not None:
+                    shadow_row = dict(zip(feat_cols, feat_values[j], strict=True))
+                    if j:
+                        row = dict(zip(feat_cols, feat_values[j - 1], strict=True))
+                if entry_block is not None:
+                    row = None
+                ctx = _BarInputs(j, idx, signal, atr, px, row, entry_block, wall, shadow_row)
                 result = self._process_bar(acct, ctx, report, force_block=None)
                 if result.blocked_flag is not None:
                     # An operator flag flipped while this bar was evaluated: redo the bar from
@@ -531,6 +615,25 @@ class PaperBroker:
             self._mark(close_eq)
             book.last_close = close_eq
 
+            # 5. Counterfactual shadow tracking (isolated reference unit; never the book).
+            shadow_rows = self._shadow_step(acct, ctx, ts)
+
+            # 6. Drift auto-shield (latched in this same commit).
+            shadow_only = acct.shadow_only_mode
+            shadow_reason = acct.shadow_only_reason
+            drift_tripped = False
+            if self.drift_auto_shield and not shadow_only:
+                drift = self._drift_after_bar(acct, close_eq, book.peak, book.daily_start)
+                if drift.tripped:
+                    shadow_only, shadow_reason, drift_tripped = True, drift.reason, True
+                    self._events.append(BrokerEvent(
+                        "DRIFT_SHADOW_ONLY",
+                        f"DRIFT_SHADOW_ONLY: {drift.reason}. New entries are blocked "
+                        "(SHADOW_ONLY_DRIFT_GUARD); exits, stops, /kill and shadow logging "
+                        "continue until a Challenger is promoted or an authorised /resume.",
+                        ts,
+                    ))
+
             new_state = AccountState(
                 account_mode=acct.account_mode,
                 initial_equity=acct.initial_equity,
@@ -547,15 +650,27 @@ class PaperBroker:
                 last_processed_bar_utc=ts,
                 model_id=self.model_id,
                 kill_requested_at_utc=acct.kill_requested_at_utc,
+                shadow_only_mode=shadow_only,
+                shadow_only_reason=shadow_reason,
+                shield_peak_equity=acct.shield_peak_equity,
+                drift_baseline_trade_id=acct.drift_baseline_trade_id,
+                shield_epoch=acct.shield_epoch,
             )
             audit = replace(audit, equity_close=_d(close_eq),
                             drawdown_pct=new_state.drawdown_pct())
-            # 5. One atomic commit (re-checks the operator flags under the write lock).
+            # 7. One atomic commit (re-checks the operator flags under the write lock).
             result = self.store.commit_bar(
-                account=new_state, opened=self._opened, closed=self._closed, audit=audit
+                account=new_state, opened=self._opened, closed=self._closed, audit=audit,
+                shadow=shadow_rows,
             )
             if result.committed:
                 report.bars_processed += 1
+                report.drift_trips += int(drift_tripped)
+                stats = self._shadow_stats
+                report.shadow_registered += stats["registered"]
+                report.shadow_filled += stats["filled"]
+                report.shadow_resolved += stats["resolved"]
+                report.shadow_void += stats["void"]
                 report.trades_closed += len(self._closed)
                 report.decisions[audit.decision] += 1
                 report.events.extend(self._events)
@@ -619,6 +734,10 @@ class PaperBroker:
             blocked = ("HALT_LATCHED", "permanent 8% drawdown latch: no new entries")
         elif acct.manual_paused:
             blocked = ("MANUAL_PAUSE", "/pause is active: no new entries")
+        elif acct.shadow_only_mode:
+            blocked = ("SHADOW_ONLY_DRIFT_GUARD",
+                       f"drift shield active ({acct.shadow_only_reason or 'drift'}): signal is "
+                       "logged and resolved in shadow only")
         elif (self.max_entry_lag is not None and ctx.wall_clock is not None
               and ts < ctx.wall_clock - self.max_entry_lag):
             blocked = ("STALE_CATCHUP_BAR",
@@ -672,6 +791,67 @@ class PaperBroker:
                              prediction=pred)
         return record(decision.code.value, decision.reason, sig=sig, sig_time=sig_time,
                       pred=pred, news=news)
+
+    # ---- Stage 5: shadow tracking + drift shield --------------------------------------------
+    def _shadow_step(self, acct: AccountState, ctx: _BarInputs,
+                     ts: pd.Timestamp) -> list[ShadowSignal]:
+        j, px = ctx.j, ctx.px
+        bar = ShadowBar(
+            ts=ts,
+            bid_open=float(px["bid_open"][j]), bid_high=float(px["bid_high"][j]),
+            bid_low=float(px["bid_low"][j]), ask_open=float(px["ask_open"][j]),
+            ask_high=float(px["ask_high"][j]), ask_low=float(px["ask_low"][j]),
+        )
+        active = self.store.load_shadow_signals((ShadowStatus.PENDING_FILL, ShadowStatus.OPEN))
+        executed = frozenset(p.signal_time_utc for p in self._opened)
+        changed = self.shadow.step(active, bar, executed_signal_bars=executed)
+        before = {s.signal_bar_utc: s.status for s in active}
+        stats: Counter[str] = Counter()
+        for row in changed:
+            was = before.get(row.signal_bar_utc)
+            if was is ShadowStatus.PENDING_FILL and row.status is not ShadowStatus.VOID:
+                stats["filled"] += 1
+            if row.status is ShadowStatus.RESOLVED:
+                stats["resolved"] += 1
+            elif row.status is ShadowStatus.VOID:
+                stats["void"] += 1
+        sig = int(ctx.signal[j])
+        if sig != 0:
+            changed.append(self._register_shadow(ctx, ts, sig))
+            stats["registered"] += 1
+        self._shadow_stats = stats
+        return changed
+
+    def _register_shadow(self, ctx: _BarInputs, ts: pd.Timestamp, sig: int) -> ShadowSignal:
+        """Bar ``j`` is a signal bar: log it with its features and the champion's view."""
+        pred: PredictionResult | None = None
+        in_sample = self.artifact_cutoff_utc is not None and ts <= self.artifact_cutoff_utc
+        if self.predictor is not None and ctx.shadow_row is not None and not in_sample:
+            pred = self.predictor.predict_meta_prob_eq(ctx.shadow_row)
+        return self.shadow.register(
+            ts, sig, float(ctx.atr[ctx.j]),
+            features=ctx.shadow_row,
+            champion_model_id=self.model_id if pred is not None else None,
+            champion_meta_prob_eq=None if pred is None else pred.meta_prob_eq,
+            champion_p_win=None if pred is None else pred.p_win,
+        )
+
+    def _drift_after_bar(self, acct: AccountState, close_eq: float, peak: float,
+                         daily_start: float) -> DriftStatus:
+        """Drift rule over the trades / marks since the shield's last reset (incl. this bar)."""
+        closed_now = [t.net_r for t in reversed(self._closed)]
+        recent = closed_now + self.store.recent_net_r(
+            DRIFT_LOOKBACK, after_id=acct.drift_baseline_trade_id)
+        if acct.shield_peak_equity is None:  # never reset: the account's own drawdown
+            eff = max(peak, daily_start, close_eq)
+        else:
+            eff = max(acct.shield_peak_equity, close_eq)
+        dd = (eff - close_eq) / eff * 100.0 if eff > 0 else 0.0
+        return evaluate_drift(recent, dd)
+
+    def drift_status(self) -> DriftStatus:
+        """Current drift-shield measure (for ``shadow-status`` / ``/model``)."""
+        return shield_status(self.store)
 
     # ---- live drift watchdog ----------------------------------------------------------------
     def check_health(self) -> HealthReport:
