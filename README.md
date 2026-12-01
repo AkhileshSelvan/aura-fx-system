@@ -26,7 +26,11 @@ decision is made by pure, deterministic code that fails closed.
             v
  SQLite PaperBroker                 one atomic WAL transaction per bar, idempotent restarts,
    + Telegram controller            broker-side SL/TP/time exits; /status /positions /pause
-                                    /resume /kill (private chat, single authorised id)
+                                    /resume /kill /model /rollback (private chat, single id)
+            |
+            v
+ Champion-Challenger loop           counterfactual shadow labels -> purged Challenger -> 4-gate
+                                    promotion of the exact evaluated, SHA-256-registered artifact
 ```
 
 The only channel from ML into risk is `TradeSignal.meta_prob`. `RiskFirewall.evaluate` is the
@@ -58,11 +62,51 @@ in [`AGENTS.md`](AGENTS.md)).
 - **Deterministic news guard.** Rollover blackout plus +/-45 min around FOMC / NFP / CPI / Core
   PCE, from a versioned calendar built from official BLS / BEA / Fed schedules. It fails closed
   on a missing, empty, invalid or expired calendar.
-- **Quality gates.** `mypy --strict` and `ruff` clean; **269 `pytest` tests**, offline and
+- **Quality gates.** `mypy --strict` and `ruff` clean; **308 `pytest` tests**, offline and
   deterministic.
-- **Adversarial audits.** **24 real edge-case defects** were found by independent adversarial
+- **Adversarial audits.** **32 real edge-case defects** were found by independent adversarial
   audits and fixed, each with a regression test: 9 in the risk-firewall math, 7 in the backtest
-  simulator, and 8 in the live daemon's concurrency and fail-safe paths.
+  simulator, 8 in the live daemon's concurrency and fail-safe paths, and 8 in the Stage 5
+  self-improvement loop (MLOps and concurrency).
+
+## Stage 5: Safe Champion–Challenger Self-Improvement
+
+The system can retrain itself, but only around the frozen risk firewall and the frozen model
+recipe: a Challenger is the same `LGBM_REG` + forward-only Platt artifact trained on a newer data
+window. Nothing in the loop can change sizing, stops or any guardrail.
+
+- **Counterfactual shadow logger.** Every raw trend-pullback signal (traded, rejected by the ML
+  floor, blocked by news / pause / overlap, or skipped in shadow-only mode) is followed on an
+  isolated $10,000 reference account with the certified exit order. Its `net_r`, `mae_r` and
+  label are bit-identical to an isolated backtest, so Challengers are trained and judged on
+  unbiased labels, not only on the trades the current model chose. Shadow rows commit in the
+  same SQLite transaction as the bar and can never be rewritten once resolved.
+- **Immutable model registry.** Artifacts live in content-addressed `{model_id}_{sha256[:12]}`
+  directories, published by one atomic rename and never overwritten. The SQLite registry records
+  each model's SHA-256; every load checks the raw bytes against that digest *before* anything is
+  unpickled. The database allows exactly one `CHAMPION`.
+- **4-gate promotion, no proxy refit.** The Challenger is trained once on labels that exit before
+  the evaluation window (24 h purge + embargo) and must contain data the Champion never saw
+  (`NO_NEW_TRAINING_DATA` otherwise). Both models are compared head-to-head on the last 60 days
+  of unseen shadow labels, counting only rows both models scored. All four gates must pass:
+  (1) at least 20 scored signals and 5 Challenger trades; (2) verified artifact with a newer data
+  cutoff; (3) Brier no worse than the Champion's + 0.005 and positive average R no lower than the
+  Champion's; (4) 5,000-run MAE-aware Monte Carlo with P(8 % halt) <= 1 %. The *exact* artifact
+  that passed is promoted, and only if the Champion it was compared against is still the
+  Champion. Every decision, with the failed gates, goes to an audit log.
+- **Drift auto-shield.** If the last 10 closed trades average below -0.35R or drawdown exceeds
+  5 %, the daemon switches to shadow-only mode: no new entries, while exits, stops, `/kill`, the
+  8 % halt and shadow logging keep running. It clears only when a Challenger is promoted or on an
+  authorised `/resume`.
+- **Telegram `/model` and `/rollback`.** `/model` reports the Champion, its data cutoff and
+  SHA-256 prefix, shield state and the last promotion decision. `/rollback` restores the previous
+  Champion after re-verifying its artifact, and refuses (changing nothing) if it is missing or
+  tampered. Neither command can clear the 8 % halt or `/kill`.
+
+Over a 2025-01-01 to 2026-11-29 offline simulation from a pre-2025 Champion, eight quarterly
+cycles produced one promotion and seven rejections with explicit gate reasons; the rollback
+checks (clean rollback, tampered-artifact refusal) passed. See
+`scripts/run_paper_daemon.py simulate-self-improve`.
 
 ## Honest sealed out-of-sample Vault scorecard (2025-01-01 to 2026-11-29)
 
@@ -139,13 +183,24 @@ Paper daemon:
 .venv/bin/python scripts/run_paper_daemon.py replay --days 90   # point-in-time SQLite replay
 ```
 
-`run-once` processes newly closed H1 bars and exits; schedule it hourly (for example with
-`launchd` or `cron` at :05). Telegram is optional; without both variables it runs in dry mode.
+`run-once` processes newly closed H1 bars (including shadow tracking and the drift shield),
+runs a Challenger cycle when one is due (every 90 days, or after the drift shield trips; time
+boxed and isolated so it can never break the tick), and exits. Schedule it hourly (for example
+with `launchd` or `cron` at :05). Telegram is optional; without both variables it runs in dry
+mode.
 
 ```bash
 export AURA_TELEGRAM_BOT_TOKEN="<your bot token>"
 export AURA_TELEGRAM_CHAT_ID="<your private chat id>"
 .venv/bin/python scripts/run_paper_daemon.py run-once
+```
+
+Self-improvement:
+
+```bash
+.venv/bin/python scripts/run_paper_daemon.py shadow-status            # champion, shield, shadow counts, audit log
+.venv/bin/python scripts/run_paper_daemon.py check-retrain --dry-run  # Champion vs Challenger scorecard, zero writes
+.venv/bin/python scripts/run_paper_daemon.py simulate-self-improve    # 2025 -> now, quarterly, scratch DB
 ```
 
 Never commit tokens. `.env` files, `data/`, SQLite databases, Parquet caches and model
@@ -158,12 +213,13 @@ src/risk/        deterministic RiskFirewall (the gate)
 src/data/        Dukascopy Bid/Ask loader, validator, zero-leakage H1 resampler
 src/strategy/    strictly causal setup detectors
 src/backtest/    Bid/Ask backtest engine (every entry through the firewall)
-src/ml/          features, purged meta-labeler, evaluator, Monte Carlo, model artifact store
+src/ml/          features, purged meta-labeler, evaluator, Monte Carlo, model artifact store,
+                 model registry, challenger promotion gate
 src/macro/       deterministic news / rollover guard
-src/execution/   broker protocol, SQLite state, paper broker, feeds, Telegram controller
+src/execution/   broker protocol, SQLite state, paper broker, shadow tracker, feeds, Telegram
 config/          versioned USD macro calendar
 scripts/         stage runners and the paper daemon CLI
-tests/           269 offline, deterministic tests
+tests/           308 offline, deterministic tests
 ```
 
 ## Disclaimer
